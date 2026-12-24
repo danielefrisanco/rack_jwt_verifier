@@ -7,6 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+Everything an OAuth 2 resource server needs next to an RFC 9068 issuer: a token type check, an
+in-process key set, RFC 9728 challenges and a token object for the application. **Read the
+*Security* section**: a service that only checks `iss` and `aud` may be accepting id_tokens as
+access tokens. **Breaking**: unknown options are refused at boot, `skip:` rules see a normalised
+path, and `JwtHelper` is gone. See the upgrade notes.
+
+### Security
+- **`require_typ:`** (String or Array) checks the token's `typ` header, ignoring case and an
+  `application/` prefix (RFC 9068 §4, RFC 8725 §3.11). An OpenID Connect issuer signs id_tokens with
+  the same key and `iss` as access tokens, and with the same `aud` where that is the `client_id`; a
+  service that checks nothing else accepts an id_token as a bearer credential. **Set
+  `require_typ: "at+jwt"` on every OAuth 2 resource server whose issuer sends it.** Off by default,
+  because many issuers send no `typ`. A missing or different `typ` is a `401 invalid_token`
+  (`InvalidTokenTypeError`) that names the expected type.
+- `decode_options` with String keys are refused at boot. ruby-jwt reads `"algorithm"` before the list
+  this gem has checked, so `decode_options: { "algorithm" => "none" }` accepted unsigned tokens.
+- Non-numeric `exp`, `nbf` and `iat` are refused on every ruby-jwt version (see *Changed*). This
+  closes [GHSA-gp6v-qjfx-hrxc](https://github.com/advisories/GHSA-gp6v-qjfx-hrxc), which has no
+  ruby-jwt 2.x fix, for tokens verified by this gem.
+
+### Added
+- **`jwks:`** key source: a key set held in this process, for a service that verifies its own tokens
+  and must not fetch its JWKS from itself. A callable (asked on every verification, never cached), a
+  JWKS `Hash`, a `JWT::JWK::Set`, or an `Array` of PEMs / `OpenSSL::PKey` objects (`kid` = RFC 7638
+  thumbprint). Several keys are told apart by `kid`, so rotation needs no restart. An empty set, a
+  missing `kid` among several keys, a symmetric key or a callable that raises is a
+  `ConfigurationError` at boot; a callable that fails later is a `503`.
+- **`resource_metadata:`** adds `resource_metadata="<url>"` to every `Bearer` challenge (RFC 9728
+  §5.1), which is how MCP clients find the authorization server. An absolute `https://` URL, checked
+  at boot.
+- **`RackJwtVerifier.token(env)`** returns a `Token` (or `nil`): `claims`, `header`, `subject`,
+  `client_id`, `scopes`, `scope?`, `jti`, `audience`, `issuer`, `expires_at`. Works with any `env_key:`.
+- **`require "rack_jwt_verifier/rails"`**: an opt-in controller mixin, `ControllerHelpers`, with
+  `current_token` and `require_scope!`, which answers as the middleware's `require_scopes` would.
+  The gem still does not depend on Rails.
+- `env["rack_jwt_verifier.header"]` (`Middleware::RACK_ENV_HEADER_KEY`): the verified JOSE header.
+- `Verifier#verify_token` returns claims and header as a `Token`; `#verify` still returns the claims.
+
+### Changed
+- **Unknown options are refused at boot** with a `ConfigurationError` that names them. They used to be
+  ignored, so a typo, or an option of a newer version, looked like a check that was never made.
+  `Verifier.new` also refuses the options that only the middleware acts on.
+- **`skip:` rules see a normalised path**: repeated slashes collapsed, one trailing slash dropped, as
+  Rails' router does. A rule for "everything except `/api`" let `//api/…` through unverified. `"/health"`
+  now also skips `//health` and `/health/`. String rules are normalised too; a Regexp that needs a
+  trailing slash at the end of the path no longer matches; callables still get the raw env.
+- **`exp`, `nbf` and `iat` must be numbers.** On ruby-jwt 2.x a textual `nbf` skipped the not-before
+  check, `exp: "9999999999"` was accepted, and an Array was a `500`. All are a `401` now.
+- `decode_options[:key]`, which never had any effect, and `decode_options[:jwks]` next to `jwks_url:`,
+  which was ignored, are refused at boot.
+- The gem describes itself as the resource-server half for any issuer that publishes a JWKS. The HMAC
+  setup with `jwt_auth_client` remains documented as a secondary one; the asymmetric 0.3.0 of that gem
+  announced here before will not ship.
+- ruby-jwt 3.3.1 or newer is recommended. The supported range stays `>= 2.8, < 4`.
+- Specs use the released `jwt_auth_client` from rubygems.org instead of a checkout, and
+  `JWT_AUTH_CLIENT_PATH` is gone. `actionpack` is a new development dependency.
+
+### Deprecated
+- **`decode_options[:jwks]`** next to a `public_key`, an undocumented way to hand ruby-jwt a key set.
+  It still works and logs a warning at boot; 0.5.0 will refuse it. Use `jwks:`.
+
+### Removed
+- **`RackJwtVerifier::JwtHelper`**, deprecated in 0.3.0, and
+  `RACK_JWT_VERIFIER_SILENCE_DEPRECATIONS`, which silenced its warning. Get real tokens from an
+  OAuth 2 / OpenID Connect issuer; in tests, sign with `JWT.encode` (`spec/support/token_factory.rb` is
+  a helper to copy).
+
+### Upgrade notes (0.3.0 → 0.4.0)
+1. If the middleware refuses to boot with `unknown option`, that option was never doing anything. Fix
+   the name or remove it.
+2. Look at the header of one of your access tokens (`JWT.decode(token, nil, false).last`). If it says
+   `"typ": "at+jwt"`, set `require_typ: "at+jwt"`.
+3. Check `skip:` rules against the normalised path, Regexps with a trailing slash above all:
+   `%r{\A/public/}` no longer matches a request for `/public/` itself.
+4. Replace `public_key: <placeholder>, decode_options: { jwks: loader }` with `jwks: loader`.
+5. Replace `JwtHelper` (see *Removed*).
+
 ## [0.3.0] - 2026-09-13
 
 Interop with [`jwt_auth_client`](https://github.com/danielefrisanco/jwt_auth_client) 0.2.0 and a
@@ -181,7 +260,8 @@ before), and a key outage answers `503` instead of `500`.
 - Initial release: `RackJwtVerifier::Middleware`, `Verifier` with pluggable cache store,
   `InProcessCache`, and `JwtHelper`.
 
-[Unreleased]: https://github.com/danielefrisanco/rack_jwt_verifier/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/danielefrisanco/rack_jwt_verifier/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/danielefrisanco/rack_jwt_verifier/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/danielefrisanco/rack_jwt_verifier/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/danielefrisanco/rack_jwt_verifier/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/danielefrisanco/rack_jwt_verifier/releases/tag/v0.1.0

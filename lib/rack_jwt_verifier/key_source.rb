@@ -94,6 +94,127 @@ module RackJwtVerifier
       end
     end
 
+    # A key set that lives in this process: a JWKS document, a JWT::JWK::Set, a
+    # list of public keys, or a callable returning any of those. For a service
+    # that already holds the keys, such as an authorization server guarding its
+    # own API, and must not fetch them over HTTP from itself.
+    #
+    # A static set is parsed once, at boot, and never changes. A callable is
+    # asked on every verification and nothing is remembered between calls: how
+    # fresh the keys are is up to the callable.
+    class InProcessJwks
+      # @param source [#call, Hash, JWT::JWK::Set, Array<String, OpenSSL::PKey::PKey>]
+      # @raise [ConfigurationError] if the source does not yield a usable set now.
+      def initialize(source)
+        if source.respond_to?(:call)
+          @callable = source
+          # `-> { jwks }` is a natural way to write a callable that has no use
+          # for the signals, so the options are only passed if they are wanted.
+          @takes_options = (source.respond_to?(:arity) ? source : source.method(:call)).arity != 0
+          call_source({})
+        else
+          @set = snapshot(build_set(source))
+        end
+      rescue KeyFetchError => e
+        raise ConfigurationError, "#{e.message}#{": #{e.cause.message}" if e.cause}"
+      end
+
+      def jwks?
+        true
+      end
+
+      # In the shape ruby-jwt's :jwks decode option expects. ruby-jwt calls it
+      # with { kid: }, and again with { kid:, kid_not_found: true, invalidate:
+      # true } when the set it got has no such kid.
+      def jwks_loader
+        ->(options) { @set || call_source(options) }
+      end
+
+      # Tells a callable to drop whatever it caches, with the signal ruby-jwt
+      # sends for an unknown kid. A static set has nothing to refresh.
+      # @return [Boolean] whether retrying could make a difference.
+      def refresh!
+        return false if @set
+
+        call_source({ invalidate: true })
+        true
+      end
+
+      private
+
+      # KeyFetchError, not a token error, for anything that goes wrong here: no
+      # key set is this service's problem, never the client's. The message goes
+      # into response bodies, so it names the exception but does not quote it.
+      def call_source(options)
+        begin
+          result = @takes_options ? @callable.call(options) : @callable.call
+        rescue StandardError => e
+          raise KeyFetchError, "jwks: the callable raised #{e.class}"
+        end
+        build_set(result)
+      end
+
+      def build_set(source)
+        set =
+          case source
+          when JWT::JWK::Set then source
+          when Hash then parse_document(source)
+          when Array then JWT::JWK::Set.new(source.map { |key| jwk_from_key(key) })
+          else
+            raise KeyFetchError, "jwks: must be a JWKS Hash, a JWT::JWK::Set, an Array of PEM strings or " \
+                                 "OpenSSL::PKey objects, or a callable returning one of those (got #{source.class})"
+          end
+        raise KeyFetchError, "jwks: contains no keys" if set.none?
+
+        # Not just useless next to public-key algorithms: ruby-jwt 2.x crashes
+        # on an RS256 token whose kid names a symmetric key.
+        raise KeyFetchError, "jwks: must hold public keys only, not symmetric (oct) ones" if symmetric_key_in?(set)
+
+        set
+      rescue KeyFetchError
+        raise
+      rescue StandardError
+        raise KeyFetchError, "jwks: is not a usable key set"
+      end
+
+      # ruby-jwt makes up a kid for a JWK that has none, so a missing kid only
+      # shows before parsing. Harmless for a single key; with several, tokens
+      # could never be matched to the right one.
+      def parse_document(document)
+        keys = Array(document["keys"] || document[:keys])
+        if keys.size > 1 && keys.any? { |key| (key["kid"] || key[:kid]).to_s.empty? }
+          raise KeyFetchError, "jwks: every key needs a kid when there is more than one"
+        end
+
+        JWT::JWK::Set.new(keys)
+      end
+
+      # A bare key gets its RFC 7638 thumbprint as kid, whatever kid generator
+      # ruby-jwt is globally configured with. Only the public half is kept.
+      def jwk_from_key(key)
+        unless key.is_a?(String) || key.is_a?(OpenSSL::PKey::PKey)
+          raise KeyFetchError, "jwks: an Array must hold PEM strings or OpenSSL::PKey objects (got #{key.class}); " \
+                               "wrap JWK hashes in a JWKS document: { keys: [...] }"
+        end
+
+        public_key = OpenSSL::PKey.read(KeySource.parse_public_key(key).public_to_der)
+        JWT::JWK.new(public_key, kid: JWT::JWK::Thumbprint.new(JWT::JWK.new(public_key)).generate)
+      end
+
+      # A private, frozen copy, so nothing the caller does to its own Hash or
+      # Set afterwards changes which keys are accepted. Exporting leaves any
+      # private halves behind.
+      def snapshot(set)
+        copy = JWT::JWK::Set.new(set.export)
+        copy.keys.freeze
+        copy.freeze
+      end
+
+      def symmetric_key_in?(set)
+        set.any? { |jwk| jwk[:kty] == "oct" }
+      end
+    end
+
     # Shared machinery for key material fetched over HTTPS: caching, strict
     # timeouts, a size cap, single-flight fetching within the process, and a
     # rate-limited refresh for key rotation. Subclasses say how to parse the

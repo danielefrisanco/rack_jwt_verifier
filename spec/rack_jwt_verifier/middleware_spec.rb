@@ -13,7 +13,7 @@ RSpec.describe RackJwtVerifier::Middleware do
   # --- Key and Token Helpers ---
 
   # Helper variables for signing and verifying tokens
-  let(:key_pair) { OpenSSL::PKey::RSA.generate(2048) }
+  let(:key_pair) { TestKeys.rsa(:issuer) }
   let(:public_key_pem) { key_pair.public_key.to_pem }
   let(:private_key_signer) { key_pair }
   let(:payload) { { 'user_id' => 101, 'iss' => TEST_ISSUER, 'aud' => TEST_AUDIENCE } }
@@ -37,7 +37,7 @@ RSpec.describe RackJwtVerifier::Middleware do
   end
 
   # A token signed by a key the verifier won't recognize
-  let(:evil_key) { OpenSSL::PKey::RSA.generate(2048) }
+  let(:evil_key) { TestKeys.rsa(:evil) }
   let(:bad_signature_token) { JWT.encode(payload, evil_key, 'RS256') }
 
   # A string that is not a valid JWT format
@@ -341,6 +341,61 @@ RSpec.describe RackJwtVerifier::Middleware do
       expect(response.status).to eq(200)
     end
 
+    # What Rails' router does before matching a route, so that a path is judged
+    # here as the one it will be served as.
+    context 'with repeated or trailing slashes in the path' do
+      def status_for(path, skip)
+        seen = build_app(verifier_options.merge(require_token: true, skip: skip))
+        Rack::MockRequest.new(seen).get('/', 'PATH_INFO' => path).status
+      end
+
+      it 'matches a String rule against the normalised path' do
+        ['/health', '//health', '/health/', '///health//'].each do |path|
+          expect(status_for(path, ['/health'])).to eq(200), path
+        end
+        expect(status_for('/health/live', ['/health'])).to eq(401)
+      end
+
+      it 'normalises the String rule too' do
+        expect(status_for('/health', ['/health/'])).to eq(200)
+        expect(status_for('/health/', ['//health/'])).to eq(200)
+      end
+
+      it 'keeps the root path' do
+        expect(status_for('/', ['/'])).to eq(200)
+        expect(status_for('//', ['/'])).to eq(200)
+        expect(status_for('/other', ['/'])).to eq(401)
+      end
+
+      it 'shows a Regexp rule the normalised path' do
+        except_api = [%r{\A/(?!api(/|\z))}]
+        expect(status_for('/about', except_api)).to eq(200)
+        ['/api', '/api/v1', '//api/v1', '/api//v1', '///api/'].each do |path|
+          expect(status_for(path, except_api)).to eq(401), path
+        end
+        expect(status_for('/public/', [%r{\A/public/}])).to eq(401) # it sees "/public"
+      end
+
+      it 'does not decode percent-escapes or resolve dot segments' do
+        ['/%68ealth', '/x/../health', '/./health'].each do |path|
+          expect(status_for(path, ['/health'])).to eq(401), path
+        end
+      end
+
+      it 'still hands a callable the raw env' do
+        paths = []
+        status_for('//health/', [->(env) { paths << env['PATH_INFO'] }])
+        expect(paths).to eq(['//health/'])
+      end
+
+      it 'copes with a path that is not valid UTF-8' do
+        middleware = RackJwtVerifier::Middleware.new(MockApp.new, verifier_options.merge(require_token: true,
+                                                                                         skip: ['/health']))
+        status, = middleware.call('PATH_INFO' => "//\xFF/", 'SCRIPT_NAME' => '')
+        expect(status).to eq(401)
+      end
+    end
+
     it 'rejects an unusable rule at boot' do
       expect { RackJwtVerifier::Middleware.new(MockApp.new, verifier_options.merge(skip: [42])) }
         .to raise_error(RackJwtVerifier::ConfigurationError, /skip: entries must be/)
@@ -475,7 +530,7 @@ RSpec.describe RackJwtVerifier::Middleware do
     let(:capturing_app) do
       lambda { |env|
         captured.merge!(env.select do |k, _|
-          k.start_with?('rack_jwt', 'my.')
+          k.start_with?('rack_jwt_verifier.payload', 'my.')
         end)
         [200, {}, ['ok']]
       }
@@ -486,6 +541,193 @@ RSpec.describe RackJwtVerifier::Middleware do
       get '/', {}, { 'HTTP_AUTHORIZATION' => "Bearer #{valid_token}" }
       expect(captured.keys).to eq(['my.claims'])
       expect(captured['my.claims']).to include('user_id' => 101)
+    end
+  end
+
+  context 'with require_typ' do
+    # An id_token next to an access token of the same issuer: same key, same
+    # iss, and — without a resource indicator — the client_id as aud in both.
+    let(:id_token) do
+      TokenFactory.sign(key: key_pair, algorithm: 'RS256', kid: 'k1', typ: 'JWT', claims: { nonce: 'n', auth_time: 1 })
+    end
+    let(:access_token) do
+      TokenFactory.sign(key: key_pair, algorithm: 'RS256', kid: 'k1', typ: 'at+jwt', claims: { scope: 'read' })
+    end
+
+    def response_to(token, **options)
+      app = build_app(verifier_options.merge(options))
+      Rack::MockRequest.new(app).get('/', 'HTTP_AUTHORIZATION' => "Bearer #{token}")
+    end
+
+    it 'refuses an id_token used as a bearer token, which is accepted without it' do
+      expect(response_to(id_token).status).to eq(200)
+
+      refused = response_to(id_token, require_typ: 'at+jwt')
+      expect(refused.status).to eq(401)
+      expect(refused.headers['www-authenticate'])
+        .to eq('Bearer error="invalid_token", error_description="Invalid token type: expected at+jwt, got JWT"')
+    end
+
+    it 'accepts the access token' do
+      expect(response_to(access_token, require_typ: 'at+jwt').status).to eq(200)
+    end
+
+    it 'names the expected type and the option when the token has no typ, and logs it' do
+      log_io = StringIO.new
+      refused = response_to(valid_token, require_typ: 'at+jwt', logger: Logger.new(log_io))
+      expect(refused.status).to eq(401)
+      expect(refused.headers['www-authenticate']).to include('Missing typ header: require_typ expects at+jwt')
+      expect(log_io.string).to include('WARN').and include('token rejected: Missing typ header')
+    end
+  end
+
+  context 'algorithm confusion' do
+    let(:jwks) { JWT::JWK::Set.new([JWT::JWK.new(key_pair, kid: 'k1')]) }
+
+    # Signed by hand: ruby-jwt >= 3.3.2 refuses to use a PEM as an HMAC secret,
+    # but nothing stops an attacker from doing so.
+    it 'rejects an HS256 token signed with the public key as the secret' do
+      claims = { iss: TEST_ISSUER, aud: TEST_AUDIENCE, exp: Time.now.to_i + 300 }
+      confused = TokenFactory.by_hand(claims, { alg: 'HS256', kid: 'k1' }) do |input|
+        OpenSSL::HMAC.digest('SHA256', public_key_pem, input)
+      end
+
+      [{ jwks: jwks }, { public_key: public_key_pem }].each do |source|
+        app = build_app(verifier_options.merge(public_key_url: nil, **source))
+        response = Rack::MockRequest.new(app).get('/', 'HTTP_AUTHORIZATION' => "Bearer #{confused}")
+        expect(response.status).to eq(401)
+        expect(response.headers['www-authenticate']).to include('Expected a different algorithm')
+      end
+    end
+  end
+
+  context 'with claims that are not numbers' do
+    %w[exp nbf iat].each do |claim|
+      it "answers 401 to a token whose #{claim} is text" do
+        claims = payload.merge('exp' => Time.now.to_i + 300, claim => 'tomorrow')
+        get '/', {}, { 'HTTP_AUTHORIZATION' => "Bearer #{TokenFactory.rs256_by_hand(claims, key_pair)}" }
+        expect(last_response.status).to eq(401)
+        expect(last_response.headers['www-authenticate']).to include("#{claim} claim must be a number")
+      end
+    end
+  end
+
+  context 'with resource_metadata' do
+    let(:url) { 'https://hub.test/.well-known/oauth-protected-resource' }
+    let(:options) { verifier_options.merge(require_scopes: ['read'], resource_metadata: url) }
+
+    def challenge_for(options, headers = {})
+      Rack::MockRequest.new(build_app(options)).get('/', headers).headers['www-authenticate']
+    end
+
+    it 'is the whole challenge when there is no token' do
+      expect(challenge_for(options)).to eq(%(Bearer resource_metadata="#{url}"))
+    end
+
+    it 'follows the error of an invalid token' do
+      expect(challenge_for(options, 'HTTP_AUTHORIZATION' => "Bearer #{invalid_token}")).to eq(
+        %(Bearer error="invalid_token", error_description="Not enough or too many segments", resource_metadata="#{url}")
+      )
+    end
+
+    it 'follows the scope of an insufficient_scope challenge' do
+      expect(challenge_for(options, 'HTTP_AUTHORIZATION' => "Bearer #{valid_token}")).to eq(
+        'Bearer error="insufficient_scope", error_description="Token lacks required scope(s): read", ' \
+        "scope=\"read\", resource_metadata=\"#{url}\""
+      )
+    end
+
+    it 'is not cut, however long' do
+      long = "https://hub.test/#{'x' * 300}"
+      expect(challenge_for(options.merge(resource_metadata: long))).to eq(%(Bearer resource_metadata="#{long}"))
+    end
+
+    it 'does not appear in a 503' do
+      stub_request(:get, key_url).to_return(status: 503)
+      expect(challenge_for(options, 'HTTP_AUTHORIZATION' => "Bearer #{valid_token}")).to be_nil
+    end
+
+    it 'must be an absolute https:// URL' do
+      ['http://hub.test/x', '/.well-known/x', 'hub.test/x', 'https:///x', 'https:x', '', 42].each do |bad|
+        expect { build_app(verifier_options.merge(resource_metadata: bad)) }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /must be an absolute https/), bad.inspect
+      end
+      ['https://hub.test/a"b', 'https://hub.test/a b', "https://hub.test/a\r\nX: y"].each do |bad|
+        expect { build_app(verifier_options.merge(resource_metadata: bad)) }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /resource_metadata is not a valid URL/), bad.inspect
+      end
+    end
+  end
+
+  context 'the Rack env' do
+    let(:envs) { [] }
+    let(:recording_app) do
+      lambda do |env|
+        envs << env
+        [200, {}, ['ok']]
+      end
+    end
+    let(:token) do
+      TokenFactory.sign(key: key_pair, algorithm: 'RS256', kid: 'k1', typ: 'at+jwt', claims: { scope: 'read' })
+    end
+
+    def call_with(token, **options)
+      env = Rack::MockRequest.env_for('/', token ? { 'HTTP_AUTHORIZATION' => "Bearer #{token}" } : {})
+      RackJwtVerifier::Middleware.new(recording_app, verifier_options.merge(options)).call(env)
+      env
+    end
+
+    it 'carries the JOSE header next to the payload' do
+      env = call_with(token)
+      expect(env['rack_jwt_verifier.header']).to eq('alg' => 'RS256', 'kid' => 'k1', 'typ' => 'at+jwt')
+      expect(env[described_class::RACK_ENV_HEADER_KEY]).to be(env['rack_jwt_verifier.header'])
+    end
+
+    it 'carries neither header nor token after a refusal or without a token' do
+      refused = [call_with(invalid_token), call_with(token, require_scopes: ['admin']), call_with(nil)]
+      expect(envs.size).to eq(1) # only the request without a token went through
+      refused.each do |env|
+        expect(env).not_to include('rack_jwt_verifier.payload')
+        expect(env).not_to include('rack_jwt_verifier.header')
+        expect(RackJwtVerifier.token(env)).to be_nil
+      end
+    end
+
+    it 'yields a Token through RackJwtVerifier.token, whatever the env_key' do
+      [{}, { env_key: 'my.claims' }].each do |options|
+        verified = RackJwtVerifier.token(call_with(token, **options))
+        expect(verified.subject).to eq('user-1')
+        expect(verified.header['typ']).to eq('at+jwt')
+        expect(verified.scope?('read')).to be(true)
+      end
+    end
+  end
+
+  context 'with a jwks callable' do
+    let(:set) { JWT::JWK::Set.new([JWT::JWK.new(key_pair, kid: 'k1')]) }
+    let(:token) { TokenFactory.sign(key: key_pair, algorithm: 'RS256', kid: 'k1') }
+    let(:base) { verifier_options.merge(public_key_url: nil, json_errors: true) }
+
+    def response_to(token, options)
+      Rack::MockRequest.new(build_app(options)).get('/', 'HTTP_AUTHORIZATION' => "Bearer #{token}")
+    end
+
+    it 'verifies against it, and answers 401 to an unknown kid' do
+      options = base.merge(jwks: -> { set })
+      expect(response_to(token, options).status).to eq(200)
+      unknown = TokenFactory.sign(key: key_pair, algorithm: 'RS256', kid: 'nope')
+      expect(response_to(unknown, options).status).to eq(401)
+    end
+
+    it 'answers 503 when it raises, with the details in the log but not in the body' do
+      log_io = StringIO.new
+      boots = [set]
+      jwks = -> { boots.shift || raise(IOError, 'db.internal refused the connection') }
+      response = response_to(token, base.merge(jwks: jwks, logger: Logger.new(log_io)))
+      expect(response.status).to eq(503)
+      expect(JSON.parse(response.body))
+        .to eq('error' => 'key_unavailable', 'error_description' => 'jwks: the callable raised IOError')
+      expect(log_io.string).to include('jwks: the callable raised IOError: db.internal refused the connection')
     end
   end
 
@@ -553,6 +795,11 @@ RSpec.describe RackJwtVerifier::Middleware do
   end
 
   context 'configuration' do
+    it 'refuses an unknown option at boot, naming it' do
+      expect { RackJwtVerifier::Middleware.new(MockApp.new, verifier_options.merge(require_type: 'at+jwt')) }
+        .to raise_error(RackJwtVerifier::ConfigurationError, /unknown option :require_type; known .*:require_typ/)
+    end
+
     it 'refuses a plain http:// public_key_url at boot' do
       expect { RackJwtVerifier::Middleware.new(MockApp.new, verifier_options.merge(public_key_url: 'http://sso.example.com/certs')) }
         .to raise_error(RackJwtVerifier::ConfigurationError, /https/)

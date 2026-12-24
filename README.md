@@ -1,19 +1,19 @@
 RackJwtVerifier
 ===============
 
-A Rack middleware that authenticates requests with JSON Web Tokens (JWT) signed by an external identity provider (SSO / OIDC) or by your own internal services.
+A Rack middleware that authenticates requests with JSON Web Tokens (JWT): the resource-server half of OAuth 2 / OpenID Connect, for any issuer that publishes a JSON Web Key Set (JWKS).
 
-It verifies the signature against the provider's public key — from a **JWKS endpoint**, a **PEM URL** or a **static key** — or, as an explicit opt-in for internal services, against a **shared HMAC secret**; validates the standard claims, caches key material, handles key rotation, and puts the verified claims into the Rack environment for your application. Works with any Rack application, including Ruby on Rails.
-
-It is the verifying half of a pair: [`jwt_auth_client`](https://github.com/danielefrisanco/jwt_auth_client) issues the tokens on the calling side. See [Pairing with jwt_auth_client](#pairing-with-jwt_auth_client).
+It verifies the signature against the issuer's public keys — from a **JWKS endpoint**, a **key set in your own process**, a **PEM URL** or a **static key** — or, as an explicit opt-in for internal services, against a **shared HMAC secret**; validates the standard claims and the token type, caches key material, handles key rotation, and puts the verified token into the Rack environment for your application. Works with any Rack application, including Ruby on Rails.
 
 Features
 --------
 
-*   **Key sources:** `jwks_url` (what Keycloak, Auth0, Okta, Entra ID, Cognito, Google… publish), `public_key_url` (a PEM public key or X.509 certificate), a static `public_key`, or — opt-in — a `shared_secret` for HMAC.
+*   **Key sources:** `jwks_url` (what Keycloak, Auth0, Okta, Entra ID, Cognito, Google… publish), `jwks` (a key set you already hold), `public_key_url` (a PEM public key or X.509 certificate), a static `public_key`, or — opt-in — a `shared_secret` for HMAC.
 *   **Algorithms:** `RS256` by default; `RS*`, `PS*`, `ES*` via `algorithms:`; `HS256`/`HS384`/`HS512` only with `shared_secret`. HS and RS/ES can never be enabled together, and `none` is always refused — at boot.
 *   **Claim validation:** `exp` (required), `nbf`, and `iss`/`aud` — which you must configure, or opt out of explicitly.
-*   **Scopes:** `require_scopes:` answers `403` with an RFC 6750 `insufficient_scope` challenge; `RackJwtVerifier::Scopes` reads scopes for per-route checks.
+*   **Token type:** `require_typ: "at+jwt"` accepts access tokens only, so an id_token of the same issuer cannot be used as one.
+*   **Scopes:** `require_scopes:` answers `403` with an RFC 6750 `insufficient_scope` challenge; `RackJwtVerifier.token(env)` and an opt-in Rails mixin cover per-route checks.
+*   **MCP / RFC 9728:** `resource_metadata:` adds the metadata URL to every challenge.
 *   **Replay protection:** optional `replay_cache:` remembers each `jti` until the token expires.
 *   **Key rotation:** unknown `kid` or a signature mismatch triggers a rate-limited refetch, so rotated keys are picked up without waiting for the cache TTL.
 *   **Caching:** in-process by default; plug in any `read`/`write` cache store (e.g. `ActiveSupport::Cache`) so all workers share one fetched key.
@@ -31,7 +31,7 @@ gem 'rack-jwt-verifier'
 $ bundle install
 ```
 
-Requires Ruby 3.1+, Rack 2.2 or 3.x, and ruby-jwt 2.8+ or 3.x.
+Requires Ruby 3.1+, Rack 2.2 or 3.x, and ruby-jwt 2.8+ or 3.x. **ruby-jwt 3.3.1 or newer is recommended**: the 2.x line has a known hole without a fix ([GHSA-gp6v-qjfx-hrxc](https://github.com/advisories/GHSA-gp6v-qjfx-hrxc), an `nbf` that is not a number skips the not-before check). This gem closes it itself on every supported version, but your own calls to `JWT.decode` are only covered by the newer ruby-jwt.
 
 Quick start
 -----------
@@ -40,21 +40,25 @@ Quick start
 # config/application.rb (Rails) or config.ru (plain Rack)
 Rails.application.config.middleware.use RackJwtVerifier::Middleware,
   jwks_url: "https://sso.example.com/.well-known/jwks.json",
+  require_typ: "at+jwt",              # access tokens only (RFC 9068)
   decode_options: {
     iss: "https://sso.example.com",   # who must have issued the token
     aud: "my-api"                     # who the token must be for
   }
 ```
 
-`iss` and `aud` are required: the middleware refuses to boot without them (see [Claim validation](#claim-validation-decode_options)).
+`iss` and `aud` are required: the middleware refuses to boot without them (see [Claim validation](#claim-validation-decode_options)). `require_typ` is optional because not every issuer sets the header, but use it if yours does (see [Token type](#token-type-require_typ)).
 
 Then, in your application:
 
 ```ruby
-claims = request.env["rack_jwt_verifier.payload"]  # Hash of claims, or nil if no token was sent
-claims["sub"]                                       # the subject
-RackJwtVerifier::Scopes.from(claims)                # => ["read:invoices", ...]
+token = RackJwtVerifier.token(request.env)  # nil if no token was sent
+token.subject                               # claims["sub"]
+token.scopes                                # => ["read:invoices", ...]
+token.claims                                # the whole payload
 ```
+
+See [Reading the token in your app](#reading-the-token-in-your-app).
 
 Key sources
 -----------
@@ -64,6 +68,7 @@ Exactly one of these must be given.
 | Option | What it serves | Notes |
 | -- | -- | -- |
 | `:jwks_url` | A JSON Web Key Set (`{"keys":[…]}`) | Tokens are matched by their `kid` header. Recommended — this is what nearly every provider publishes. |
+| `:jwks` | The same key set, already in this process: a callable, a JWKS `Hash`, a `JWT::JWK::Set`, or an `Array` of public keys | No network access. See [In-process key set](#in-process-key-set). |
 | `:public_key_url` | A single PEM public key **or** an X.509 certificate | Fine for providers that expose one key. |
 | `:public_key` | A PEM string, certificate PEM, or `OpenSSL::PKey` | No network access at all. Handy for `ENV["SSO_PUBLIC_KEY"]`. |
 | `:shared_secret` | An HMAC secret: a `String`, or `{ env: "VAR_NAME" }` | Enables `HS256`/`HS384`/`HS512`. For a small trusted set of internal services only — see below. |
@@ -87,9 +92,30 @@ Tokens without a `kid` header are rejected when using `jwks_url`. If your provid
 
 `EdDSA` is not in scope: ruby-jwt 2.x only provides it through the native `rbnacl` gem and 3.x through `jwt-eddsa`; neither is a dependency here.
 
+### In-process key set
+
+An authorization server that guards its own API verifies **its own tokens**. It should not fetch its JWKS over HTTP from itself, and while it rotates keys it has two of them, so a single `public_key` is not enough. Give it the key set directly:
+
+```ruby
+Rails.application.config.middleware.use RackJwtVerifier::Middleware,
+  jwks: -> { SigningKey.jwks },       # e.g. { keys: [{ kty: "RSA", kid: "…", n: "…", e: "AQAB" }, …] }
+  require_typ: "at+jwt",
+  decode_options: { iss: "https://sso.example.com", aud: "https://sso.example.com/api" }
+```
+
+`jwks:` accepts:
+
+*   **A callable** returning any of the forms below. It is called on every verification and the gem remembers nothing in between, so how fresh the keys are is up to you. If it takes an argument, it receives the options ruby-jwt passes to a JWKS loader: `{ kid: "…" }` first, then `{ kid: "…", kid_not_found: true, invalidate: true }` if the set has no such `kid`, and `{ invalidate: true }` if a signature did not verify. A callable that caches should drop its cache on `invalidate`. Anyone can send a token with a made-up `kid`, so limit how often that may reach your database.
+*   **A JWKS `Hash`** (String or Symbol keys) or a **`JWT::JWK::Set`**: read once at boot, and copied, so later changes to your object have no effect.
+*   **An `Array`** of PEM strings, certificates or `OpenSSL::PKey` objects. Each key gets its RFC 7638 thumbprint as `kid`, so this fits issuers that use the thumbprint as `kid`.
+
+**Rotation.** Publish both keys in the set, sign with the new one, and drop the old one when its last token has expired. Tokens are matched by `kid`, nothing is fetched, and with a callable no restart is needed.
+
+**Checked at boot**, with a `ConfigurationError`: an empty set, several keys of which one has no `kid`, a symmetric key, or a callable that raises. This means that the callable **runs once whenever the middleware is built**, with an empty options hash. Rails builds its middleware on every boot, so if the keys are in the database, that includes boots where the table does not exist yet, such as the first `db:migrate`; leave the middleware out of those. A callable that fails *later* makes the request a `503`, like a JWKS endpoint that is down.
+
 ### Shared secret (HMAC) — internal services only
 
-Asymmetric keys are the default and the recommended path: the verifier only ever holds a *public* key, so a compromised API cannot mint tokens. A shared secret is different — **every service holding it can mint tokens for every audience**. Use `shared_secret` for a small, trusted set of internal services that you control on both ends (this is what `jwt_auth_client` 0.2.x needs), keep the set of holders small, and move to asymmetric keys when the issuer supports them.
+Asymmetric keys are the default and the recommended path: the verifier only ever holds a *public* key, so a compromised API cannot mint tokens. A shared secret is different — **every service holding it can mint tokens for every audience**. Use `shared_secret` for a small, trusted set of internal services that you control on both ends, and keep the set of holders small. For anything else, use an OAuth 2 issuer and `jwks_url`.
 
 ```ruby
 use RackJwtVerifier::Middleware,
@@ -100,9 +126,9 @@ use RackJwtVerifier::Middleware,
 
 Guardrails, all enforced at boot with a `RackJwtVerifier::ConfigurationError`:
 
-*   The secret must be at least **32 / 48 / 64 bytes** for HS256 / HS384 / HS512 (RFC 7518 §3.2) — the same rule `jwt_auth_client` applies when signing. `openssl rand -hex 32` produces a 64-byte hex string that satisfies all three.
-*   `shared_secret` cannot be combined with `public_key`, `public_key_url` or `jwks_url`, and `HS*` cannot appear in `algorithms` without it, nor next to `RS*`/`ES*`/`PS*`. This closes the classic algorithm-confusion attack in which an attacker signs a token with `HS256` using the *public* key as the secret.
-*   `none` is refused everywhere, in any spelling, including through `decode_options`.
+*   The secret must be at least **32 / 48 / 64 bytes** for HS256 / HS384 / HS512 (RFC 7518 §3.2). `openssl rand -hex 32` produces a 64-byte hex string that satisfies all three.
+*   `shared_secret` cannot be combined with any other key source, and `HS*` cannot appear in `algorithms` without it, nor next to `RS*`/`ES*`/`PS*`. This closes the classic algorithm-confusion attack in which an attacker signs a token with `HS256` using the *public* key as the secret.
+*   `none` is refused everywhere, in any spelling, including through `decode_options` (whose keys must be Symbols: ruby-jwt would let a String `"algorithm"` override the checked list).
 
 Caching and key rotation
 ------------------------
@@ -126,17 +152,21 @@ Within one process only one thread performs a fetch on a cold cache; the others 
 Options
 -------
 
+An option that is not listed here is refused at boot with a `ConfigurationError` that names it, so a typo in a security option cannot pass for a check.
+
 ### Middleware
 
 | Option | Default | Purpose |
 | -- | -- | -- |
 | `:require_token` | `false` | `true`: a request with no `Bearer` token gets a `401`. `false`: it is passed through with no payload set, and your application decides. |
-| `:skip` | `[]` | Paths that bypass the middleware entirely: exact strings (`"/health"`), regexps (`%r{\A/public/}`), or callables on the env (`->(env) { env["REQUEST_METHOD"] == "OPTIONS" }`). Matched against `SCRIPT_NAME + PATH_INFO`. |
-| `:env_key` | `"rack_jwt_verifier.payload"` | Rack env key that receives the verified claims. |
-| `:json_errors` | `false` | Render `401`/`503` bodies as `{"error": "...", "error_description": "..."}` with `content-type: application/json`. |
-| `:on_error` | — | `->(env, reason, exception) { … }` returning a Rack response to use instead of the default, or `nil` to keep the default. `reason` is `:missing_token`, `:invalid_token` or `:key_unavailable`. |
+| `:skip` | `[]` | Paths that bypass the middleware entirely: exact strings (`"/health"`), regexps (`%r{\A/public/}`), or callables on the env (`->(env) { env["REQUEST_METHOD"] == "OPTIONS" }`). See [Skip rules](#skip-rules). |
+| `:env_key` | `"rack_jwt_verifier.payload"` | Rack env key that receives the verified claims. `RackJwtVerifier.token(env)` works with any value. |
+| `:json_errors` | `false` | Render `401`/`403`/`503` bodies as `{"error": "...", "error_description": "..."}` with `content-type: application/json`. |
+| `:on_error` | — | `->(env, reason, exception) { … }` returning a Rack response to use instead of the default, or `nil` to keep the default. `reason` is `:missing_token`, `:invalid_token`, `:insufficient_scope`, `:key_unavailable` or `:replay_cache_unavailable`. |
 | `:logger` | `env["rack.logger"]` | Rejected tokens log at `warn`, key-fetch failures at `error`. Falls back to the request's `rack.logger` (`Rails.logger` in Rails), then to silence. |
 | `:require_scopes` | `[]` | Scopes every token must grant. A token lacking one gets `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"`. Implies `require_token: true`. See *Scopes*. |
+| `:require_typ` | not checked | Accepted `typ` header(s), a String or an Array, e.g. `"at+jwt"`. **Recommended for every OAuth 2 resource server.** See [Token type](#token-type-require_typ). |
+| `:resource_metadata` | — | `https://` URL of your RFC 9728 metadata document, added to every challenge. See [MCP](#mcp--protected-resource-metadata). |
 | `:require_iss_aud` | `true` | Refuse to boot unless `decode_options` sets both `iss` and `aud`. `false` logs a warning instead. |
 | `:replay_cache` | off | `true` to record each `jti` in `cache_store`, or a cache store to record it in. See *Replay protection*. |
 
@@ -155,7 +185,7 @@ Responses over 64 KB are refused — a PEM key is under 1 KB and a JWKS a few KB
 
 ### Claim validation (`:decode_options`)
 
-Everything here is handed to `JWT.decode`.
+Everything here is handed to `JWT.decode`. Keys must be Symbols.
 
 | Option | Default | Purpose |
 | -- | -- | -- |
@@ -168,14 +198,84 @@ Everything here is handed to `JWT.decode`.
 | `:verify_not_before` | `true` | Check `nbf`. Leave on. |
 | `:allow_nil_kid` | `false` | JWKS only: accept tokens without a `kid`. |
 
+`exp`, `nbf` and `iat` must be JSON numbers when present; a token where one is not is refused, whatever the ruby-jwt version.
+
+`decode_options[:jwks]` is deprecated in favour of the [`jwks:`](#in-process-key-set) key source, and will be refused in 0.5.0.
+
 > The `jwt` gem only checks `iss`/`aud`/`sub` when the matching `verify_iss`/`verify_aud`/`verify_sub` flag is also `true`. This middleware switches the flag on automatically whenever you supply a value, so `iss: "…"` really is enforced. An explicit `verify_iss: false` next to `iss:` is respected.
 
 **`iss` and `aud` are required.** A key proves who *signed* a token, not who it was *for* — and a shared secret proves even less. `Middleware.new` raises `ConfigurationError` when either is missing. If you genuinely cannot check them (a provider that sets no `aud`, say), pass `require_iss_aud: false`; the middleware then logs a warning at boot instead.
 
+Token type (`require_typ`)
+--------------------------
+
+**Set `require_typ: "at+jwt"` on any OAuth 2 resource server whose issuer follows RFC 9068.** Without it, an id_token can pass for an access token:
+
+1.  An OpenID Connect issuer signs its id_tokens and its access tokens with the same key, and both carry the same `iss`.
+2.  An id_token's `aud` is the `client_id`. If the client did not ask for a particular resource, that is often the `aud` of its access tokens too.
+3.  So a service configured with that `iss` and `aud: "<client_id>"` accepts the id_token as a bearer credential. An id_token is meant for the client alone, and is handed around and logged accordingly.
+
+`require_scopes` happens to catch this, since an id_token has no scopes, but only on services that require one. What reliably tells the two apart is the `typ` header: `at+jwt` for access tokens (RFC 9068 §2.1), usually `JWT` for id_tokens.
+
+```ruby
+use RackJwtVerifier::Middleware,
+  jwks_url: "https://sso.example.com/.well-known/jwks.json",
+  require_typ: "at+jwt",
+  decode_options: { iss: "https://sso.example.com", aud: "my-client-id" }
+```
+
+The comparison ignores case and an `application/` prefix (`AT+JWT` and `application/at+jwt` match, as RFC 9068 §4 asks). A token with another `typ`, or none, gets a `401 invalid_token` that names the expected type. Pass an Array to accept several.
+
+It is off by default because many issuers send no `typ`, or `JWT` for everything. Look at a token of yours before switching it on: `JWT.decode(token, nil, false).last`.
+
+Reading the token in your app
+-----------------------------
+
+`RackJwtVerifier.token(env)` returns the verified token, or `nil` if the request carried none (or its path was skipped):
+
+```ruby
+token = RackJwtVerifier.token(env)
+
+token.claims       # the payload Hash
+token.header       # the JOSE header Hash: alg, kid, typ
+token.subject      # claims["sub"]
+token.client_id    # claims["azp"] || claims["client_id"]
+token.scopes       # => ["read:invoices"]
+token.scope?("read:invoices", "write:invoices")   # all of them?
+token.jti, token.audience, token.issuer
+token.expires_at   # a Time
+```
+
+The raw Hashes are in `env["rack_jwt_verifier.payload"]` (or your `:env_key`) and `env["rack_jwt_verifier.header"]`.
+
+### Rails
+
+The mixin is opt-in; the gem does not load or depend on Rails.
+
+```ruby
+require "rack_jwt_verifier/rails"
+
+class ApplicationController < ActionController::API
+  include RackJwtVerifier::ControllerHelpers
+end
+
+class InvoicesController < ApplicationController
+  before_action -> { require_scope!("read:invoices") }
+
+  def index
+    render json: Invoice.where(owner: current_token.subject)
+  end
+end
+```
+
+*   `current_token` is `RackJwtVerifier.token(request.env)`.
+*   `require_scope!(*scopes)` lets the request go on only if the token grants every scope. Otherwise the client gets the response the middleware's `require_scopes` would have sent, `json_errors`, `resource_metadata` and `on_error` included: a `403 insufficient_scope`, or a `401` without a token.
+*   It works by raising (`InsufficientScopeError`, `MissingTokenError`) and rendering in a `rescue_from`, so an action it is called from stops there. Rails tries the `rescue_from` declared last first, so if you have one for `StandardError`, put it *above* the `include`.
+
 Scopes
 ------
 
-The verified claims are in `env["rack_jwt_verifier.payload"]`, `sub` included. Scopes are read from a `scopes` claim (an Array of Strings, what `jwt_auth_client` emits) or, failing that, an OAuth-style space-delimited `scope` String.
+Scopes are read from a `scopes` claim (an Array of Strings) or, failing that, an OAuth-style space-delimited `scope` String.
 
 Require scopes globally on the middleware:
 
@@ -192,14 +292,42 @@ WWW-Authenticate: Bearer error="insufficient_scope", error_description="Token la
 
 (`reason` is `:insufficient_scope` for `on_error` and JSON bodies; the hook receives a `RackJwtVerifier::InsufficientScopeError` with `#required` and `#missing`). `require_scopes` implies `require_token: true`.
 
-For per-route checks, use the helper in your application:
+For per-route checks, use `token.scope?` or `require_scope!` ([above](#reading-the-token-in-your-app)), or the helper they are built on, which takes any claims Hash:
 
 ```ruby
-claims = request.env["rack_jwt_verifier.payload"]
 RackJwtVerifier::Scopes.from(claims)                            # => ["read:invoices"]
 RackJwtVerifier::Scopes.include?(claims, "write:invoices")      # => false
 RackJwtVerifier::Scopes.missing(claims, %w[read:x write:x])     # => ["write:x"]
 ```
+
+MCP / protected resource metadata
+---------------------------------
+
+A client of a [Model Context Protocol](https://modelcontextprotocol.io) server finds the authorization server through the `401` it gets first: the challenge points to the resource's metadata document (RFC 9728 §5.1). Set the URL and the middleware adds it to every challenge:
+
+```ruby
+use RackJwtVerifier::Middleware, …,
+  require_token: true,
+  resource_metadata: "https://mcp.example.com/.well-known/oauth-protected-resource"
+```
+
+```
+WWW-Authenticate: Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"
+WWW-Authenticate: Bearer error="invalid_token", error_description="…", resource_metadata="https://…"
+WWW-Authenticate: Bearer error="insufficient_scope", error_description="…", scope="…", resource_metadata="https://…"
+```
+
+It must be an absolute `https://` URL. Serving the document is up to your application, and its path must be reachable without a token: add it to `skip:` if this middleware covers it. A response from your own `on_error` hook is sent as it is, without the parameter.
+
+Skip rules
+----------
+
+Strings and regexps are matched against `SCRIPT_NAME + PATH_INFO` the way a router sees it: repeated slashes count as one and a trailing slash is dropped. Rails serves `//api/users/` as `/api/users`, so a rule must judge it as `/api/users` too, or a rule such as "everything except `/api`" could be walked around.
+
+*   `"/health"` skips `/health`, `//health` and `/health/`, but not `/health/live`.
+*   A regexp never sees a trailing slash: `%r{\A/public/}` matches `/public/logo.png` but not `/public/`. Use `%r{\A/public(/|\z)}` to cover both.
+*   Percent-escapes are not decoded and dot segments (`/a/../b`) not resolved; Rails' router does not do so either.
+*   A **callable gets the raw env**. If it looks at the path, it has to normalise it itself.
 
 Replay protection
 -----------------
@@ -214,7 +342,7 @@ use RackJwtVerifier::Middleware, …,
 ```
 
 *   The store is the same `read`/`write` abstraction as `cache_store`. `true` uses `cache_store` (or a fresh `InProcessCache` when none was given). An **in-process store only detects replays within one worker**; use a shared store (`Rails.cache` on Redis/Memcached) for real protection.
-*   `jwt_auth_client` mints a fresh `jti` per request by default (`token_reuse_seconds = 0`), so replay protection works out of the box; with `token_reuse_seconds > 0` on the issuer, do not enable it here.
+*   Use it only where every request carries a fresh token. OAuth 2 clients normally reuse an access token until it expires, and every request after the first would be refused.
 *   The check runs only after every other check passed, so an expired or mis-signed token cannot "burn" a `jti`.
 *   A replay store that raises makes the request fail **closed**: `503` with `Retry-After`, reason `:replay_cache_unavailable`. You asked for the guarantee; skipping it silently would be worse than a retryable error. (The key cache, by contrast, fails open — a fetch still verifies the signature.)
 *   Keys are `rack_jwt_verifier:jti:<sha256 of jti>`, written with `unless_exist: true` so stores that support it (ActiveSupport's do) close the check-then-write window.
@@ -227,10 +355,10 @@ Request flow
     *   No token: passed through with no payload — or `401` with `WWW-Authenticate: Bearer` if `require_token: true`.
 3.  Key material is read from the cache, or fetched on a miss.
 4.  Signature and claims are verified.
-    *   Success: the claims are stored in `env["rack_jwt_verifier.payload"]` and the request continues.
-    *   Invalid token (expired, bad signature, wrong issuer/audience, unknown `kid`, replayed `jti`): `401` with `WWW-Authenticate: Bearer error="invalid_token", error_description="…"`.
+    *   Success: claims and header are stored in the Rack env (`rack_jwt_verifier.payload`, `rack_jwt_verifier.header`) and the request continues.
+    *   Invalid token (expired, bad signature, wrong issuer/audience, wrong `typ`, unknown `kid`, replayed `jti`): `401` with `WWW-Authenticate: Bearer error="invalid_token", error_description="…"`.
     *   Valid token without a required scope: `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"`.
-    *   Key material unavailable (endpoint down, timeout, not a key), or the replay store down: `503` with `Retry-After: 5` — the failure is on our side, not the client's.
+    *   Key material unavailable (endpoint down, timeout, not a key, a `jwks:` callable that raises), or the replay store down: `503` with `Retry-After: 5` — the failure is on our side, not the client's.
 
 `JWT::DecodeError`s raised by *your* application are never intercepted; only the middleware's own verification step is guarded.
 
@@ -239,18 +367,20 @@ Errors
 
 | Class | Raised when |
 | -- | -- |
-| `RackJwtVerifier::ConfigurationError` | An unusable option set, at boot (`Middleware.new` / `Verifier.new`): no or several key sources, `HS*` mixed with `RS*`, a short secret, missing `iss`/`aud`, an `http://` URL, … |
+| `RackJwtVerifier::ConfigurationError` | An unusable option set, at boot (`Middleware.new` / `Verifier.new`): an unknown option, no or several key sources, an unusable `jwks:`, `HS*` mixed with `RS*`, a short secret, missing `iss`/`aud`, an `http://` URL, … |
 | `RackJwtVerifier::KeyFetchError` | Key material could not be fetched or parsed. The middleware turns it into a `503`. |
 | `RackJwtVerifier::ReplayCacheError` | The replay store could not be read or written. `503`. |
 | `RackJwtVerifier::ReplayedTokenError` (`< JWT::InvalidJtiError`) | A `jti` was presented twice. `401`. |
-| `RackJwtVerifier::InsufficientScopeError` | Handed to `on_error` for a `403`; carries `#required` and `#missing`. |
+| `RackJwtVerifier::InvalidTokenTypeError` (`< JWT::DecodeError`) | The `typ` header is not one `require_typ` accepts. `401`. |
+| `RackJwtVerifier::InsufficientScopeError` | Handed to `on_error` for a `403`, raised by `require_scope!`; carries `#required` and `#missing`. |
+| `RackJwtVerifier::MissingTokenError` | Raised by `require_scope!` when there is no token. `401`. |
 
-All but `ReplayedTokenError` inherit from `RackJwtVerifier::Error`. Token verification failures are ruby-jwt's `JWT::DecodeError` family.
+All but `ReplayedTokenError` and `InvalidTokenTypeError` inherit from `RackJwtVerifier::Error`. Token verification failures are ruby-jwt's `JWT::DecodeError` family.
 
-Pairing with jwt_auth_client
-----------------------------
+HMAC between internal services (jwt_auth_client)
+------------------------------------------------
 
-[`jwt_auth_client`](https://github.com/danielefrisanco/jwt_auth_client) is the issuing half: it mints `{ iss, sub, aud, scopes, iat, nbf, exp, jti, … }` tokens and sends them as `Bearer` tokens from one internal service to another. Today (0.2.x) it signs with `HS256`/`HS384`/`HS512` and a shared secret; asymmetric signing with a `kid` is planned for its 0.3.0, at which point the verifier side below becomes a `jwks_url`.
+This is the secondary setup, for a few internal services that call each other and share a secret; with an OAuth 2 issuer, use `jwks_url` as in the [Quick start](#quick-start). [`jwt_auth_client`](https://github.com/danielefrisanco/jwt_auth_client) 0.2.x is an issuer for it: it mints `{ iss, sub, aud, scopes, iat, nbf, exp, jti, … }` tokens with `HS256`/`HS384`/`HS512` and sends them as `Bearer` tokens. It is HMAC-only, and no asymmetric version is planned.
 
 Issuer (`config/initializers/jwt_auth_client.rb` in the *calling* service):
 
@@ -276,7 +406,7 @@ Rails.application.config.middleware.use RackJwtVerifier::Middleware,
     aud: "billing_api"                            # the target_service the caller names
   },
   require_scopes: ["read:invoices"],              # optional
-  replay_cache: true, cache_store: Rails.cache    # optional
+  replay_cache: true, cache_store: Rails.cache    # optional; the issuer mints a fresh jti per request
 ```
 
 The claims then arrive as `env["rack_jwt_verifier.payload"]`: `sub` is the caller's `user_id`, `scopes` its scopes, and any custom claims from `Issuable#jwt_claims` (`user_id`, `email`, …) come through unchanged. The [interop spec](spec/rack_jwt_verifier/interop_spec.rb) exercises exactly this round trip against the real gem.
@@ -284,6 +414,7 @@ The claims then arrive as `env["rack_jwt_verifier.payload"]`: `sub` is the calle
 Security considerations
 -----------------------
 
+*   **Set `require_typ: "at+jwt"`** if your issuer does, or its id_tokens are accepted as access tokens wherever the audience matches.
 *   **`iss` and `aud` are mandatory** for a reason: without them any token signed by the provider — for any application — is accepted. Opt out only when you cannot check them, and know what that means.
 *   **Use HTTPS for key URLs.** `allow_insecure_http` exists for local development only. Redirects are never followed.
 *   **Prefer `jwks_url`.** It supports multiple keys and `kid`-based rotation; a single PEM URL cannot express an overlap period.
@@ -301,9 +432,11 @@ A few choices that are not obvious from the code:
 *   **`iss`/`aud` switch their `verify_*` flag on automatically.** ruby-jwt ignores an expected claim value unless the flag is set; requiring users to pass both is how the 0.1.0 README ended up recommending a configuration that enforced nothing.
 *   **Key-fetch failures answer 503, not 401.** The client did nothing wrong; a 401 would make it discard a valid token and re-authenticate.
 *   **Rotation refetches are rate-limited** (`refetch_interval`) so a stream of forged tokens cannot be turned into a stream of requests to the provider.
-*   **The HMAC key-length rule lives here, not in ruby-jwt.** ruby-jwt 2.x verifies with any non-empty String; the RFC 7518 minimum is enforced by this gem so both halves of the pair agree.
+*   **The HMAC key-length rule lives here, not in ruby-jwt.** ruby-jwt 2.x verifies with any non-empty String; the RFC 7518 minimum is enforced by this gem.
 *   **The replay store fails closed, the key cache fails open.** A key-cache miss still ends in a verified signature; a skipped replay check silently drops a guarantee the operator asked for.
-*   **`JwtHelper` is deprecated** (removal in 0.4.0). It was a second token issuer inside the verifier, signing without `iss`/`aud`/`nbf`/`jti`. Issue with `jwt_auth_client`; in test suites sign with `JWT.encode` (see `spec/support/token_factory.rb`). It warns once per process; `RACK_JWT_VERIFIER_SILENCE_DEPRECATIONS=1` silences it.
+*   **`exp`, `nbf` and `iat` are looked at before the signature is verified.** ruby-jwt 2.x runs them through `to_i`, which accepts text and crashes on arrays, so checking its result would be too late. The early look can only refuse a token.
+*   **`require_scope!` raises instead of rendering.** Rendering does not stop an action; a `require_scope!` in the middle of one would answer `403` and still do the work.
+*   **The gem does not issue tokens.** `JwtHelper` was removed in 0.4.0. Use an OAuth 2 / OpenID Connect issuer for real tokens, and `JWT.encode` in tests (`spec/support/token_factory.rb` is a helper to copy).
 
 Development
 -----------
@@ -318,7 +451,7 @@ $ BUNDLE_GEMFILE=gemfiles/rack_2.gemfile bundle exec rspec   # the Rack 2 leg
 $ BUNDLE_GEMFILE=gemfiles/jwt_3.gemfile bundle exec rspec    # the ruby-jwt 3 leg
 ```
 
-The interop specs need a checkout of `jwt_auth_client` next to this repository (or `JWT_AUTH_CLIENT_PATH=/path/to/it`); they skip otherwise.
+The interop specs use the released `jwt_auth_client` gem. Its 0.2.0 requires ruby-jwt 2, so they are skipped on the ruby-jwt 3 leg.
 
 License
 -------
