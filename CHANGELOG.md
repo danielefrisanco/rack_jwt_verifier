@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Development only: the interop specs use `jwt_auth_client` 0.2.2, which allows ruby-jwt 3, and now run
   on every CI leg. The main `Gemfile` resolves to ruby-jwt 3, so the separate leg is now
   `gemfiles/jwt_2.gemfile`.
+- README, *In-process key set*: for boots that have no keys yet, keep the middleware mounted with a
+  throwaway public key, so that a wrong condition refuses every token. The previous advice, leaving the
+  middleware out, would leave the API unprotected.
 
 ## [0.4.0] - 2026-12-24
 

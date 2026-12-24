@@ -111,7 +111,17 @@ Rails.application.config.middleware.use RackJwtVerifier::Middleware,
 
 **Rotation.** Publish both keys in the set, sign with the new one, and drop the old one when its last token has expired. Tokens are matched by `kid`, nothing is fetched, and with a callable no restart is needed.
 
-**Checked at boot**, with a `ConfigurationError`: an empty set, several keys of which one has no `kid`, a symmetric key, or a callable that raises. This means that the callable **runs once whenever the middleware is built**, with an empty options hash. Rails builds its middleware on every boot, so if the keys are in the database, that includes boots where the table does not exist yet, such as the first `db:migrate`; leave the middleware out of those. A callable that fails *later* makes the request a `503`, like a JWKS endpoint that is down.
+**Checked at boot**, with a `ConfigurationError`: an empty set, several keys of which one has no `kid`, a symmetric key, or a callable that raises. This means that the callable **runs once whenever the middleware is built**, with an empty options hash. A callable that fails *later* makes the request a `503`, like a JWKS endpoint that is down.
+
+**Booting without keys.** Rails builds its middleware on every boot, including those that have no keys yet: the first `db:migrate`, or `assets:precompile` in a Docker build. Keep the middleware mounted there and give it a throwaway public key, whose private half nobody has:
+
+```ruby
+jwks: keys_available ? -> { SigningKey.jwks } : [OpenSSL::PKey::RSA.new(2048).public_key]
+```
+
+If `keys_available` is ever wrong in production, every token is refused with a `401`: the API is down, but not open. The condition is read once, at boot, so restart the application when the keys are there. Requests without a token are treated as always, so this does not replace `require_token: true`.
+
+Leaving the middleware out of such boots works as well, but if that condition is ever wrong in production, the API runs **without any protection**, and nothing tells you.
 
 ### Shared secret (HMAC) — internal services only
 
