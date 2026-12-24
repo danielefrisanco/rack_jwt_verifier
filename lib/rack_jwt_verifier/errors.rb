@@ -7,14 +7,15 @@ module RackJwtVerifier
   # verification failures keep raising ruby-jwt's JWT::DecodeError family.
   class Error < StandardError; end
 
-  # Raised at boot for an unusable option set: no key source, a shared secret
-  # next to a public key, HS* mixed with RS*/ES*, a too-short secret, missing
-  # iss/aud, ... Raised from Middleware.new / Verifier.new, never per request.
+  # Raised at boot for an unusable option set: an unknown option, no key source,
+  # a shared secret next to a public key, HS* mixed with RS*/ES*, a too-short
+  # secret, missing iss/aud, ... Raised from Middleware.new / Verifier.new,
+  # never per request.
   class ConfigurationError < Error; end
 
   # Raised when the verification key material cannot be obtained or parsed:
-  # the remote endpoint is down or slow, returned something that is not a
-  # key, or the configured static key does not parse.
+  # the remote endpoint is down or slow or returned something that is not a
+  # key, or a `jwks:` callable raised or returned an unusable key set.
   class KeyFetchError < Error; end
 
   # Raised when the replay cache (jti store) cannot be read or written. The
@@ -26,8 +27,17 @@ module RackJwtVerifier
   # InvalidJtiError so it travels the same 401 path as any other bad claim.
   class ReplayedTokenError < JWT::InvalidJtiError; end
 
-  # Handed to the :on_error hook when a token lacks a scope listed in
-  # require_scopes. Carries what was required and what was missing.
+  # Raised when a token's JOSE `typ` header is not one of those listed in
+  # require_typ. A JWT::DecodeError, so it is a 401 like any other bad token.
+  class InvalidTokenTypeError < JWT::DecodeError; end
+
+  # Raised by ControllerHelpers#require_scope! when the request carries no
+  # verified token at all.
+  class MissingTokenError < Error; end
+
+  # A token lacks a scope listed in require_scopes (handed to the :on_error
+  # hook) or passed to ControllerHelpers#require_scope!. Carries what was
+  # required and what was missing.
   class InsufficientScopeError < Error
     attr_reader :required, :missing
 

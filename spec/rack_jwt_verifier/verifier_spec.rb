@@ -6,7 +6,7 @@ require 'stringio'
 
 RSpec.describe RackJwtVerifier::Verifier do
   # Helper to generate keys and tokens for testing
-  let(:key_pair) { OpenSSL::PKey::RSA.generate(2048) }
+  let(:key_pair) { TestKeys.rsa(:issuer) }
   let(:public_key_pem) { key_pair.public_key.to_pem }
 
   let(:key_url) { 'https://sso.example.com/api/v1/public_key' }
@@ -59,9 +59,40 @@ RSpec.describe RackJwtVerifier::Verifier do
     it 'requires exactly one key source' do
       expect { described_class.new({}) }
         .to raise_error(RackJwtVerifier::ConfigurationError,
-                        /exactly one of :public_key, :public_key_url, :jwks_url, :shared_secret/)
+                        /exactly one of :public_key, :public_key_url, :jwks_url, :shared_secret, :jwks must/)
       expect { described_class.new(public_key_url: key_url, jwks_url: key_url) }
         .to raise_error(RackJwtVerifier::ConfigurationError, /got :public_key_url and :jwks_url/)
+    end
+
+    context 'unknown options' do
+      it 'refuses them, naming each one' do
+        expect { described_class.new(public_key: public_key_pem, requre_typ: 'at+jwt', foo: 1) }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /unknown options :requre_typ, :foo; known options are/)
+      end
+
+      it 'refuses a known option given as a String, which would be ignored' do
+        expect { described_class.new(public_key: public_key_pem, 'require_typ' => 'at+jwt') }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /unknown option "require_typ"/)
+      end
+
+      it 'refuses a middleware option, which the Verifier would not act on' do
+        expect { described_class.new(public_key: public_key_pem, require_scopes: ['a']) }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /unknown option :require_scopes/)
+      end
+    end
+
+    context 'decode_options that would get around the policy' do
+      # ruby-jwt looks at "algorithm" before the policy-checked :algorithms, so
+      # this used to accept unsigned tokens.
+      it 'refuses String keys' do
+        expect { described_class.new(public_key: public_key_pem, decode_options: { 'algorithm' => 'none' }) }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /must be Symbols \(got "algorithm"\)/)
+      end
+
+      it 'refuses :key, which ruby-jwt ignores' do
+        expect { described_class.new(public_key: public_key_pem, decode_options: { key: public_key_pem }) }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /decode_options\[:key\] has no effect.*jwks:/)
+      end
     end
 
     context 'public_key_url validation' do
@@ -585,7 +616,317 @@ RSpec.describe RackJwtVerifier::Verifier do
     end
   end
 
+  # --- In-process key set ---
+
+  describe 'jwks' do
+    let(:second_key) { TestKeys.rsa(:second) }
+
+    def kid_token(kid, key, **claims)
+      JWT.encode(payload.merge('exp' => Time.now.to_i + 300).merge(claims), key, 'RS256', { kid: kid }.compact)
+    end
+
+    def document(kids_to_keys)
+      JSON.parse(jwks_json(kids_to_keys))
+    end
+
+    def expect_refused_at_boot(jwks, message)
+      expect { described_class.new(jwks: jwks) }.to raise_error(RackJwtVerifier::ConfigurationError, message)
+    end
+
+    shared_examples 'a two-key set' do
+      it 'selects the key by kid and never touches the network' do
+        v = described_class.new(jwks: jwks)
+        expect(v.verify(kid_token('k1', key_pair))).to include('user_id' => 123)
+        expect(v.verify(kid_token('k2', second_key))).to include('user_id' => 123)
+        expect(WebMock).not_to have_requested(:any, //)
+      end
+
+      it 'rejects an unknown kid, a missing kid and a signature by the other key' do
+        v = described_class.new(jwks: jwks)
+        expect { v.verify(kid_token('nope', key_pair)) }.to raise_error(JWT::DecodeError, /kid nope/)
+        expect { v.verify(kid_token(nil, key_pair)) }.to raise_error(JWT::DecodeError, /kid/)
+        expect { v.verify(kid_token('k1', second_key)) }.to raise_error(JWT::VerificationError)
+      end
+    end
+
+    context 'as a Hash with String keys' do
+      let(:jwks) { document('k1' => key_pair, 'k2' => second_key) }
+
+      it_behaves_like 'a two-key set'
+
+      it 'is read once: changing the Hash afterwards changes nothing' do
+        v = described_class.new(jwks: jwks)
+        jwks['keys'].clear
+        expect(v.verify(kid_token('k1', key_pair))).to include('user_id' => 123)
+      end
+    end
+
+    context 'as a Hash with Symbol keys' do
+      let(:jwks) { JSON.parse(jwks_json('k1' => key_pair, 'k2' => second_key), symbolize_names: true) }
+
+      it_behaves_like 'a two-key set'
+    end
+
+    context 'as a JWT::JWK::Set' do
+      let(:jwks) { JWT::JWK::Set.new([JWT::JWK.new(key_pair, kid: 'k1'), JWT::JWK.new(second_key, kid: 'k2')]) }
+
+      it_behaves_like 'a two-key set'
+
+      it 'is copied: adding a key to the Set afterwards does not make it trusted' do
+        v = described_class.new(jwks: jwks)
+        jwks.add(JWT::JWK.new(TestKeys.rsa(:evil), kid: 'evil'))
+        expect { v.verify(kid_token('evil', TestKeys.rsa(:evil))) }.to raise_error(JWT::DecodeError, /kid evil/)
+      end
+    end
+
+    context 'as an Array of public keys' do
+      def thumbprint(key)
+        # RFC 7638 §3.1, spelled out: the required members, in lexicographic order.
+        n, e = JWT::JWK.new(key.public_key).export.values_at(:n, :e)
+        json = %({"e":"#{e}","kty":"RSA","n":"#{n}"})
+        Base64.urlsafe_encode64(OpenSSL::Digest.digest('SHA256', json), padding: false)
+      end
+
+      it 'gives each PEM, certificate or OpenSSL::PKey its RFC 7638 thumbprint as kid' do
+        third = TestKeys.rsa(:third)
+        v = described_class.new(jwks: [public_key_pem, second_key.public_key, certificate_pem_for(third)])
+        [key_pair, second_key, third].each do |key|
+          expect(v.verify(kid_token(thumbprint(key), key))).to include('user_id' => 123)
+        end
+      end
+
+      it 'refuses a PEM that does not parse, and anything that is not a key' do
+        expect_refused_at_boot(['not a key'], /jwks: is not a usable key set/)
+        expect_refused_at_boot([JWT::JWK.new(key_pair).export], /PEM strings or OpenSSL::PKey.*wrap JWK hashes/)
+      end
+    end
+
+    it 'verifies an ES256 token when algorithms allows it' do
+      ec_key = OpenSSL::PKey::EC.generate('prime256v1')
+      v = described_class.new(jwks: document('ec1' => ec_key, 'k1' => key_pair), algorithms: ['ES256'])
+      token = JWT.encode(payload.merge('exp' => Time.now.to_i + 300), ec_key, 'ES256', kid: 'ec1')
+      expect(v.verify(token)).to include('user_id' => 123)
+    end
+
+    context 'as a callable' do
+      let(:calls) { [] }
+      let(:current) { { set: document('k1' => key_pair) } }
+      let(:callable) do
+        lambda do |options|
+          calls << options
+          current[:set]
+        end
+      end
+      let(:v) { described_class.new(jwks: callable) }
+
+      it 'is called for every verification and never cached' do
+        v
+        calls.clear
+        3.times { v.verify(kid_token('k1', key_pair)) }
+        expect(calls).to eq([{ kid: 'k1' }] * 3)
+      end
+
+      it 'follows a rotation: the new key verifies, the old one no longer does' do
+        v.verify(kid_token('k1', key_pair))
+        current[:set] = document('k2' => second_key)
+        expect(v.verify(kid_token('k2', second_key))).to include('user_id' => 123)
+        expect { v.verify(kid_token('k1', key_pair)) }.to raise_error(JWT::DecodeError, /kid k1/)
+      end
+
+      it 'passes on the signals a caching callable needs to refresh on an unknown kid' do
+        cached = document('k1' => key_pair)
+        caching = lambda do |options|
+          cached = document('k1' => key_pair, 'k2' => second_key) if options[:kid_not_found] && options[:invalidate]
+          cached
+        end
+        expect(described_class.new(jwks: caching).verify(kid_token('k2', second_key))).to include('user_id' => 123)
+      end
+
+      it 'signals invalidate: and retries when a signature does not verify (same kid, new key)' do
+        cached = document('k1' => key_pair)
+        caching = lambda do |options|
+          cached = document('k1' => second_key) if options[:invalidate]
+          cached
+        end
+        expect(described_class.new(jwks: caching).verify(kid_token('k1', second_key))).to include('user_id' => 123)
+      end
+
+      it 'rejects an unknown kid as a bad token' do
+        expect { v.verify(kid_token('nope', key_pair)) }.to raise_error(JWT::DecodeError, /kid nope/)
+      end
+
+      it 'accepts a callable that takes no arguments, and any object with #call' do
+        set = current[:set]
+        holder = Class.new { define_method(:call) { set } }.new
+        [-> { set }, proc { set }, holder, holder.method(:call)].each do |source|
+          expect(described_class.new(jwks: source).verify(kid_token('k1', key_pair))).to include('user_id' => 123)
+        end
+      end
+
+      it 'raises ConfigurationError at boot when its first call raises, saying why' do
+        expect_refused_at_boot(-> { raise IOError, 'no database' }, /jwks: the callable raised IOError: no database/)
+      end
+
+      it 'raises ConfigurationError at boot when it returns something unusable' do
+        expect_refused_at_boot(-> {}, /jwks: must be a JWKS Hash.*got NilClass/)
+        expect_refused_at_boot(-> { { keys: [] } }, /jwks: contains no keys/)
+      end
+
+      it 'raises KeyFetchError, not a token error, when it fails later' do
+        v
+        current[:set] = { keys: [] }
+        expect { v.verify(kid_token('k1', key_pair)) }
+          .to raise_error(described_class::KeyFetchError, /jwks: contains no keys/)
+
+        allow(callable).to receive(:call).and_raise(JWT::DecodeError, 'db host 10.0.0.1 is down')
+        expect { v.verify(kid_token('k1', key_pair)) }
+          .to raise_error(described_class::KeyFetchError, 'jwks: the callable raised JWT::DecodeError')
+      end
+    end
+
+    context 'validation at boot' do
+      it 'refuses an empty key set' do
+        expect_refused_at_boot({ 'keys' => [] }, /jwks: contains no keys/)
+        expect_refused_at_boot({}, /jwks: contains no keys/)
+        expect_refused_at_boot([], /jwks: contains no keys/)
+        expect_refused_at_boot(JWT::JWK::Set.new, /jwks: contains no keys/)
+      end
+
+      it 'refuses a set with several keys unless every one has a kid' do
+        jwks = document('k1' => key_pair, 'k2' => second_key)
+        jwks['keys'].last.delete('kid')
+        expect_refused_at_boot(jwks, /jwks: every key needs a kid/)
+      end
+
+      it 'accepts a single key without a kid' do
+        jwks = document('k1' => key_pair)
+        jwks['keys'].first.delete('kid')
+        v = described_class.new(jwks: jwks, decode_options: { allow_nil_kid: true })
+        expect(v.verify(kid_token(nil, key_pair))).to include('user_id' => 123)
+      end
+
+      it 'refuses a symmetric key' do
+        oct = { 'kty' => 'oct', 'kid' => 'hs', 'k' => Base64.urlsafe_encode64('x' * 32) }
+        jwks = document('k1' => key_pair)
+        jwks['keys'] << oct
+        expect_refused_at_boot(jwks, /jwks: must hold public keys only/)
+      end
+
+      it 'refuses anything else' do
+        expect_refused_at_boot(jwks_json('k1' => key_pair), /jwks: must be a JWKS Hash.*got String/)
+        expect_refused_at_boot({ keys: [{ kty: 'RSA', kid: 'half' }] }, /jwks: is not a usable key set/)
+      end
+
+      it 'cannot be combined with another key source' do
+        jwks = document('k1' => key_pair)
+        expect { described_class.new(jwks: jwks, public_key: public_key_pem) }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /got :public_key and :jwks/)
+        expect { described_class.new(jwks: jwks, jwks_url: 'https://sso.example.com/jwks') }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /got :jwks_url and :jwks/)
+      end
+    end
+
+    # What SecureSSOHub does up to 0.3.0: a placeholder public_key, and the real
+    # key set handed to ruby-jwt. Deprecated in 0.4.0, refused in 0.5.0.
+    describe 'the decode_options[:jwks] pass-through' do
+      let(:log_io) { StringIO.new }
+
+      it 'still works next to a public_key, with a deprecation warning' do
+        loader = ->(_options) { document('k1' => key_pair, 'k2' => second_key) }
+        v = described_class.new(public_key: public_key_pem, decode_options: { jwks: loader },
+                                logger: Logger.new(log_io))
+        expect(v.verify(kid_token('k2', second_key))).to include('user_id' => 123)
+        expect(log_io.string).to match(/WARN.*decode_options\[:jwks\] is deprecated and will be refused in 0\.5\.0/)
+      end
+
+      it 'warns on stderr when there is no logger' do
+        expect { described_class.new(public_key: public_key_pem, decode_options: { jwks: document('k1' => key_pair) }) }
+          .to output(/decode_options\[:jwks\] is deprecated/).to_stderr
+      end
+
+      it 'is refused next to a key set, which used to win silently' do
+        jwks = document('k1' => key_pair)
+        [{ jwks: jwks }, { jwks_url: 'https://sso.example.com/jwks' }].each do |source|
+          expect { described_class.new(**source, decode_options: { jwks: jwks }) }
+            .to raise_error(RackJwtVerifier::ConfigurationError, /decode_options\[:jwks\] cannot be combined/)
+        end
+      end
+    end
+  end
+
+  # --- Token type ---
+
+  describe 'require_typ' do
+    def typ_token(typ, **claims)
+      JWT.encode(payload.merge('exp' => Time.now.to_i + 300).merge(claims.transform_keys(&:to_s)), key_pair, 'RS256',
+                 { typ: typ }.compact)
+    end
+
+    def verifier_requiring(typ, **options)
+      described_class.new(public_key: public_key_pem, require_typ: typ, **options)
+    end
+
+    ['at+jwt', 'AT+JWT', 'application/at+jwt', 'Application/AT+JWT'].each do |typ|
+      it "accepts #{typ} for at+jwt, and the other way round" do
+        expect(verifier_requiring('at+jwt').verify(typ_token(typ))).to include('user_id' => 123)
+        expect(verifier_requiring(typ).verify(typ_token('at+jwt'))).to include('user_id' => 123)
+      end
+    end
+
+    ['JWT', 'id+jwt', 'at+jwt2', 'text/at+jwt', '', 5].each do |typ|
+      it "rejects #{typ.inspect}, naming the expected type" do
+        expect { verifier_requiring('at+jwt').verify(typ_token(typ)) }
+          .to raise_error(RackJwtVerifier::InvalidTokenTypeError, /expected at\+jwt, got/)
+      end
+    end
+
+    it 'rejects a token without a typ, mentioning the option' do
+      expect { verifier_requiring('at+jwt').verify(typ_token(nil)) }
+        .to raise_error(RackJwtVerifier::InvalidTokenTypeError, 'Missing typ header: require_typ expects at+jwt')
+    end
+
+    it 'accepts any type in a list' do
+      v = verifier_requiring(%w[at+jwt JWT])
+      expect(v.verify(typ_token('jwt'))).to include('user_id' => 123)
+      expect { v.verify(typ_token('id+jwt')) }
+        .to raise_error(RackJwtVerifier::InvalidTokenTypeError, /expected at\+jwt or jwt, got/)
+    end
+
+    it 'does not check anything by default' do
+      v = described_class.new(public_key: public_key_pem)
+      [nil, 'JWT', 'whatever'].each { |typ| expect(v.verify(typ_token(typ))).to include('user_id' => 123) }
+    end
+
+    it 'is checked after the signature' do
+      token = JWT.encode(payload.merge('exp' => Time.now.to_i + 300), TestKeys.rsa(:evil), 'RS256', typ: 'JWT')
+      expect { verifier_requiring('at+jwt').verify(token) }.to raise_error(JWT::VerificationError)
+    end
+
+    it 'is checked before the replay guard, so a refused token does not burn its jti' do
+      v = verifier_requiring('at+jwt', replay_cache: true)
+      expect { v.verify(typ_token('JWT', jti: 'once')) }.to raise_error(RackJwtVerifier::InvalidTokenTypeError)
+      expect(v.verify(typ_token('at+jwt', jti: 'once'))).to include('user_id' => 123)
+    end
+
+    it 'refuses an unusable value at boot' do
+      ['', ' ', 'application/', [], [nil], [''], :'at+jwt', false].each do |typ|
+        expect { verifier_requiring(typ) }
+          .to raise_error(RackJwtVerifier::ConfigurationError, /require_typ must be a non-empty String/)
+      end
+    end
+  end
+
   # --- Token Verification ---
+
+  describe '#verify_token' do
+    it 'returns the verified claims together with the JOSE header' do
+      token = JWT.encode(payload.merge('exp' => Time.now.to_i + 300), key_pair, 'RS256', kid: 'k1', typ: 'at+jwt')
+      verified = verifier.verify_token(token)
+      expect(verified).to be_a(RackJwtVerifier::Token)
+      expect(verified.claims).to include(payload)
+      expect(verified.header).to eq('alg' => 'RS256', 'kid' => 'k1', 'typ' => 'at+jwt')
+    end
+  end
 
   describe '#verify' do
     it 'returns the payload of a valid, correctly signed token' do
@@ -600,7 +941,7 @@ RSpec.describe RackJwtVerifier::Verifier do
     end
 
     it 'raises JWT::IncorrectAlgorithm for a token signed with a different algorithm' do
-      hmac_token = JWT.encode(payload.merge('exp' => Time.now.to_i + 300), 'shared-secret', 'HS256')
+      hmac_token = JWT.encode(payload.merge('exp' => Time.now.to_i + 300), 'x' * 32, 'HS256')
       expect { verifier.verify(hmac_token) }.to raise_error(JWT::IncorrectAlgorithm)
     end
 
@@ -637,6 +978,32 @@ RSpec.describe RackJwtVerifier::Verifier do
 
       it 'rejects a token whose nbf is in the future beyond leeway' do
         expect { verifier.verify(token_with(nbf: now.to_i + 120)) }.to raise_error(JWT::ImmatureSignature)
+      end
+    end
+
+    # ruby-jwt neither encodes such tokens nor, before 3.3.1, refuses them.
+    context 'exp, nbf and iat that are not numbers' do
+      let(:now) { Time.now.to_i }
+
+      %w[exp nbf iat].each do |claim|
+        ['tomorrow', '9999999999', '0', nil, true, [1], { 'a' => 1 }].each do |value|
+          it "rejects #{claim}: #{value.inspect}" do
+            token = TokenFactory.rs256_by_hand(payload.merge('exp' => now + 300, claim => value), key_pair)
+            expect { verifier.verify(token) }.to raise_error(JWT::InvalidPayload, "#{claim} claim must be a number")
+          end
+        end
+
+        it "rejects a #{claim} too large for a Float" do
+          claims = JSON.generate(payload.merge('exp' => now + 300, claim => 'HUGE')).sub('"HUGE"', '1e400')
+          token = TokenFactory.rs256_by_hand(claims, key_pair)
+          expect { verifier.verify(token) }.to raise_error(JWT::InvalidPayload, "#{claim} claim must be a number")
+        end
+      end
+
+      it 'accepts fractional numbers' do
+        token = TokenFactory.rs256_by_hand(payload.merge('exp' => now + 300.5, 'nbf' => now - 0.5, 'iat' => now - 0.5),
+                                           key_pair)
+        expect(verifier.verify(token)).to include('user_id' => 123)
       end
     end
 
@@ -699,7 +1066,7 @@ RSpec.describe RackJwtVerifier::Verifier do
       end
 
       it 'keeps the RS256 default when other decode options are customised' do
-        hmac_token = JWT.encode(payload.merge('exp' => Time.now.to_i + 300), 'shared-secret', 'HS256')
+        hmac_token = JWT.encode(payload.merge('exp' => Time.now.to_i + 300), 'x' * 32, 'HS256')
         expect { verifier_with(decode_options: { leeway: 10 }).verify(hmac_token) }
           .to raise_error(JWT::IncorrectAlgorithm)
       end

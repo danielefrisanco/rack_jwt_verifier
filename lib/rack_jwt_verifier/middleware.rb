@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-require "json"
 require "logger"
+require_relative "error_responder"
 require_relative "errors"
 require_relative "scopes"
 require_relative "verifier"
@@ -16,24 +16,32 @@ module RackJwtVerifier
     # to retrieve the authenticated user's details.
     RACK_ENV_PAYLOAD_KEY = "rack_jwt_verifier.payload"
 
+    # Rack env key of the verified JOSE header (`alg`, `kid`, `typ`, ...).
+    RACK_ENV_HEADER_KEY = "rack_jwt_verifier.header"
+
+    # Rack env key of the Token that RackJwtVerifier.token(env) returns. Set
+    # next to the payload, and wherever :env_key puts that.
+    RACK_ENV_TOKEN_KEY = "rack_jwt_verifier.token"
+
+    # Rack env key of the ErrorResponder in use, for ControllerHelpers.
+    RACK_ENV_RESPONDER_KEY = "rack_jwt_verifier.error_responder"
+
     # Seconds a client is told to wait before retrying after a 503.
-    RETRY_AFTER_SECONDS = 5
+    RETRY_AFTER_SECONDS = ErrorResponder::RETRY_AFTER_SECONDS
+
+    # Status and default plain-text body for each refusal reason.
+    ERROR_RESPONSES = ErrorResponder::RESPONSES
+
+    # The options handled here; the rest belong to the Verifier.
+    OPTIONS = %i[
+      env_key json_errors logger on_error require_iss_aud require_scopes require_token resource_metadata skip
+    ].freeze
 
     # Used when neither a :logger option nor env["rack.logger"] is available.
     NULL_LOGGER = Logger.new(IO::NULL)
 
-    # Status and default plain-text body for each way a request can be refused.
-    # The reason symbol doubles as the `error` code in JSON bodies.
-    ERROR_RESPONSES = {
-      missing_token: [401, "Unauthorized: Bearer token required."],
-      invalid_token: [401, "Unauthorized: Invalid or expired JWT."],
-      insufficient_scope: [403, "Forbidden: the token does not grant the required scope."],
-      key_unavailable: [503, "Service Unavailable: could not fetch the token verification key."],
-      replay_cache_unavailable: [503, "Service Unavailable: could not check the token for replay."]
-    }.freeze
-
     # @param app [#call] The downstream Rack application.
-    # @param options [Hash] Middleware options; everything else is forwarded to Verifier.
+    # @param options [Hash] Middleware options, plus those of Verifier. Any other option is refused.
     # @option options [Boolean] :require_token Reject requests that carry no Bearer token
     #   (default: false, pass through).
     # @option options [Logger] :logger Logger for verification failures
@@ -41,7 +49,8 @@ module RackJwtVerifier
     # @option options [String] :env_key Rack env key that receives the payload
     #   (default: RACK_ENV_PAYLOAD_KEY).
     # @option options [Array<String, Regexp, #call>] :skip Paths (exact string, regexp) or
-    #   predicates on env that bypass the middleware.
+    #   predicates on env that bypass the middleware. Strings and regexps see the path as a
+    #   router does, without repeated or trailing slashes; a callable gets the raw env.
     # @option options [Boolean] :json_errors Render 401/503 bodies as JSON
     #   `{"error", "error_description"}` (default: plain text).
     # @option options [#call] :on_error `->(env, reason, exception) { rack_response or nil }`
@@ -50,20 +59,23 @@ module RackJwtVerifier
     #   lacking one gets a 403 with an `insufficient_scope` challenge. Implies :require_token.
     # @option options [Boolean] :require_iss_aud Refuse to boot unless decode_options carries
     #   both :iss and :aud (default: true). `false` logs a warning instead.
+    # @option options [String] :resource_metadata https:// URL of this resource's RFC 9728
+    #   metadata document, added to every WWW-Authenticate challenge (default: none).
     # @raise [ConfigurationError] for an unusable option set.
     def initialize(app, options = {})
+      Verifier.reject_unknown_options!(options, OPTIONS | Verifier::OPTIONS)
       @app = app
       @logger = options[:logger]
       @env_key = options.fetch(:env_key, RACK_ENV_PAYLOAD_KEY)
       @skip = validate_skip_rules(Array(options[:skip]))
-      @json_errors = options.fetch(:json_errors, false)
-      @on_error = options[:on_error]
+      @responder = ErrorResponder.new(json_errors: options.fetch(:json_errors, false), on_error: options[:on_error],
+                                      resource_metadata: options[:resource_metadata])
       @require_scopes = validate_required_scopes(options[:require_scopes])
       @require_token = resolve_require_token(options)
 
       # The Verifier instance is initialized with options (like public_key_url)
       # and is responsible for all crypto and key management.
-      @verifier = Verifier.new(options)
+      @verifier = Verifier.new(options.slice(*Verifier::OPTIONS))
 
       enforce_claim_policy(options)
     end
@@ -71,13 +83,14 @@ module RackJwtVerifier
     def call(env)
       return @app.call(env) if skip?(env)
 
+      env[RACK_ENV_RESPONDER_KEY] = @responder
       token = extract_token(env)
 
       # With no token the request is passed down the stack and the application
       # decides how to treat the unauthenticated state — unless require_token
       # is set, in which case it is rejected here.
       unless token
-        return error_response(env, :missing_token, nil) if @require_token
+        return refuse(env, :missing_token, nil) if @require_token
 
         return @app.call(env)
       end
@@ -86,35 +99,48 @@ module RackJwtVerifier
       # downstream application must propagate, not be turned into a 401 here.
       begin
         # Use the Verifier to handle the complex crypto and validation logic
-        payload = @verifier.verify(token)
+        verified = @verifier.verify_token(token)
       rescue JWT::DecodeError => e
         # Invalid signature, expired, bad claim: the client's problem.
         logger(env).warn { "rack_jwt_verifier: token rejected: #{e.message}" }
-        return error_response(env, :invalid_token, e)
+        return refuse(env, :invalid_token, e)
       rescue KeyFetchError => e
         # We could not obtain the key to check the token: our problem, not the
         # client's, so answer 503 rather than 401.
-        logger(env).error { "rack_jwt_verifier: #{e.message}" }
-        return error_response(env, :key_unavailable, e)
+        logger(env).error { "rack_jwt_verifier: #{describe(e)}" }
+        return refuse(env, :key_unavailable, e)
       rescue ReplayCacheError => e
         logger(env).error { "rack_jwt_verifier: #{e.message}" }
-        return error_response(env, :replay_cache_unavailable, e)
+        return refuse(env, :replay_cache_unavailable, e)
       end
 
-      missing = Scopes.missing(payload, @require_scopes)
+      missing = Scopes.missing(verified.claims, @require_scopes)
       unless missing.empty?
         error = InsufficientScopeError.new(required: @require_scopes, missing: missing)
         logger(env).warn { "rack_jwt_verifier: #{error.message}" }
-        return error_response(env, :insufficient_scope, error)
+        return refuse(env, :insufficient_scope, error)
       end
 
-      # On successful verification, store the payload in the Rack environment
-      env[@env_key] = payload
+      # On successful verification, store the results in the Rack environment
+      env[@env_key] = verified.claims
+      env[RACK_ENV_HEADER_KEY] = verified.header
+      env[RACK_ENV_TOKEN_KEY] = verified
 
       @app.call(env)
     end
 
     private
+
+    def refuse(env, reason, error)
+      @responder.call(env, reason, error)
+    end
+
+    # A KeyFetchError ends up in response bodies, so its message may leave out
+    # details of the exception behind it. The log gets them.
+    def describe(error)
+      cause = error.cause&.message
+      cause.nil? || error.message.include?(cause) ? error.message : "#{error.message}: #{cause}"
+    end
 
     # Extracts the JWT from the standard Authorization header format: "Bearer <token>".
     # The scheme is matched case-insensitively (RFC 7235 §2.1).
@@ -136,7 +162,7 @@ module RackJwtVerifier
     def skip?(env)
       return false if @skip.empty?
 
-      path = "#{env['SCRIPT_NAME']}#{env['PATH_INFO']}"
+      path = normalize_path("#{env['SCRIPT_NAME']}#{env['PATH_INFO']}")
       @skip.any? do |rule|
         case rule
         when String then rule == path
@@ -146,9 +172,22 @@ module RackJwtVerifier
       end
     end
 
+    # Repeated and trailing slashes do not matter to a router (Rails' drops them
+    # before matching), so they must not matter here either: "//api" would be
+    # judged as one path and served as another. Percent-escapes and dot segments
+    # do make a different path, to a router as well as here. Done on the bytes,
+    # because #squeeze raises on a path that is not valid UTF-8.
+    def normalize_path(path)
+      squeezed = path.b.squeeze("/")
+      squeezed = squeezed.delete_suffix("/") unless squeezed == "/"
+      squeezed.force_encoding(path.encoding)
+    end
+
+    # String rules are normalised like the path, or "/health/" could never match.
     def validate_skip_rules(rules)
-      rules.each do |rule|
-        next if rule.is_a?(String) || rule.is_a?(Regexp) || rule.respond_to?(:call)
+      rules.map do |rule|
+        next normalize_path(rule) if rule.is_a?(String)
+        next rule if rule.is_a?(Regexp) || rule.respond_to?(:call)
 
         raise ConfigurationError, "skip: entries must be a String, a Regexp or respond to #call (got #{rule.inspect})"
       end
@@ -207,55 +246,6 @@ module RackJwtVerifier
       when Array then value.any? { |v| present?(v) }
       else true
       end
-    end
-
-    # Builds the refusal for `reason`, letting an :on_error hook take over
-    # first. Returning nil from the hook falls back to the default response.
-    def error_response(env, reason, error)
-      custom = @on_error&.call(env, reason, error)
-      return custom if custom
-
-      status, default_text = ERROR_RESPONSES.fetch(reason)
-      description = error && sanitize_description(error.message)
-
-      headers = {}
-      headers["www-authenticate"] = challenge(reason, description) if [401, 403].include?(status)
-      headers["retry-after"] = RETRY_AFTER_SECONDS.to_s if status == 503
-
-      if @json_errors
-        body = JSON.generate(error: reason, error_description: description || default_text)
-        respond(status, body, "application/json", headers)
-      else
-        respond(status, default_text, "text/plain", headers)
-      end
-    end
-
-    # RFC 6750 §3: a request that carried no credentials at all gets the bare
-    # challenge, without an error code; otherwise the code and a description.
-    # An insufficient_scope challenge also names the scopes required (§3.1).
-    def challenge(reason, description)
-      return "Bearer" if reason == :missing_token
-
-      code = reason == :insufficient_scope ? "insufficient_scope" : "invalid_token"
-      value = "Bearer error=\"#{code}\""
-      value << ", error_description=\"#{description}\"" if description && !description.empty?
-      value << ", scope=\"#{sanitize_description(@require_scopes.join(' '))}\"" if reason == :insufficient_scope
-      value
-    end
-
-    # error_description is a quoted-string: keep it to the characters RFC 6750
-    # allows inside one (printable ASCII minus `"` and `\`) and a sane length.
-    def sanitize_description(message)
-      message.to_s.gsub(/[^\x20-\x21\x23-\x5B\x5D-\x7E]/, "")[0, 200]
-    end
-
-    # Rack 3 requires lowercase header names; they are equally valid on Rack 2.
-    def respond(status, body, content_type, extra_headers = {})
-      headers = {
-        "content-type" => content_type,
-        "content-length" => body.bytesize.to_s
-      }.merge(extra_headers)
-      [status, headers, [body]]
     end
   end
 end

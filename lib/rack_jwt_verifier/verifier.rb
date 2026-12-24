@@ -5,12 +5,14 @@ require_relative "errors"
 require_relative "in_process_cache"
 require_relative "key_source"
 require_relative "replay_guard"
+require_relative "token"
 
 module RackJwtVerifier
   # Decodes and verifies JWTs against key material from a configured source:
-  # a static PEM, a PEM served at a URL, a JWKS endpoint, or a shared HMAC
-  # secret. Handles caching, key rotation, claim enforcement and optional jti
-  # replay protection so the middleware does not have to.
+  # a static PEM, a PEM served at a URL, a JWKS endpoint, a key set held in this
+  # process, or a shared HMAC secret. Handles caching, key rotation, claim and
+  # token-type enforcement and optional jti replay protection so the middleware
+  # does not have to.
   class Verifier
     # Kept under the old constant so existing `rescue Verifier::KeyFetchError`
     # code keeps working.
@@ -32,7 +34,16 @@ module RackJwtVerifier
     # Exactly one of these tells the Verifier where its key comes from. Having
     # shared_secret in the same exclusive set is what rules out "a secret next
     # to a public key" — the classic RS256/HS256 confusion setup.
-    KEY_SOURCE_OPTIONS = %i[public_key public_key_url jwks_url shared_secret].freeze
+    KEY_SOURCE_OPTIONS = %i[public_key public_key_url jwks_url shared_secret jwks].freeze
+
+    # Every option the Verifier understands; anything else is refused.
+    OPTIONS = (KEY_SOURCE_OPTIONS + %i[
+      algorithms allow_insecure_http cache_store cache_ttl decode_options http_timeout logger refetch_interval
+      replay_cache require_typ
+    ]).freeze
+
+    # NumericDate claims (RFC 7519 §2): JSON numbers, or the token is invalid.
+    NUMERIC_CLAIMS = %w[exp nbf iat].freeze
 
     # The HMAC family, only ever enabled by shared_secret.
     HMAC_ALGORITHMS = %w[HS256 HS384 HS512].freeze
@@ -64,12 +75,29 @@ module RackJwtVerifier
       leeway: 60 # Allow a 60-second clock skew for "exp" and "nbf" claims
     }.freeze
 
-    # @param options [Hash] Configuration options.
+    # Refuses options nobody would act on: a misspelt (or newer) security option
+    # must not look like it is doing something.
+    # @raise [ConfigurationError] naming the unknown options.
+    def self.reject_unknown_options!(options, known)
+      unknown = options.keys - known
+      return if unknown.empty?
+
+      raise ConfigurationError,
+            "unknown option#{'s' if unknown.size > 1} #{unknown.map(&:inspect).join(', ')}; " \
+            "known options are #{known.map(&:inspect).join(', ')}"
+    end
+
+    # @param options [Hash] Configuration options. An option not listed here is refused.
     # @option options [String, OpenSSL::PKey] :public_key A static PEM public key or X.509 certificate.
     # @option options [String] :public_key_url The https:// URL serving a PEM public key or certificate.
     # @option options [String] :jwks_url The https:// URL serving a JSON Web Key Set.
     # @option options [String, Hash] :shared_secret An HMAC secret (String) or `{ env: "VAR" }`.
     #   Enables the HS* algorithms; mutually exclusive with the public-key sources.
+    # @option options [#call, Hash, JWT::JWK::Set, Array<String, OpenSSL::PKey>] :jwks A key set held in this
+    #   process: a JWKS document, a list of public keys, or a callable returning one of those on every
+    #   verification (see KeySource::InProcessJwks).
+    # @option options [String, Array<String>] :require_typ Accepted values of the token's `typ` header, e.g.
+    #   "at+jwt" to accept RFC 9068 access tokens and refuse id_tokens (default: not checked).
     # @option options [Array<String>] :algorithms Accepted signing algorithms
     #   (default: ["RS256"], or ["HS256"] with :shared_secret).
     # @option options [Boolean] :allow_insecure_http Permit a plain http:// URL (development only).
@@ -80,12 +108,16 @@ module RackJwtVerifier
     # @option options [Boolean, Object] :replay_cache `true` to track `jti` in :cache_store (or a fresh
     #   InProcessCache), or a cache store to track it in. Tokens are then required to carry a `jti`
     #   and a second presentation before `exp` is rejected.
-    # @option options [Logger] :logger Where cache-store failures are reported (default: silent).
+    # @option options [Logger] :logger Where cache-store failures and deprecations are reported (default:
+    #   silent, and stderr for deprecations).
     # @option options [Hash] :decode_options Custom options for JWT.decode.
     # @raise [ConfigurationError] for an unusable option set.
     def initialize(options = {})
+      self.class.reject_unknown_options!(options, OPTIONS)
+      check_decode_options!(options)
       source_name = key_source_name(options)
       @key_source = build_key_source(source_name, options)
+      @require_typ = build_required_types(options[:require_typ])
       @algorithms = build_algorithms(source_name, options)
       @decode_options = build_decode_options(options.fetch(:decode_options, {}), replay: replay_wanted?(options))
       @replay_guard = build_replay_guard(options, @decode_options[:leeway])
@@ -98,15 +130,25 @@ module RackJwtVerifier
     # Decodes and verifies the JWT.
     # @param token [String] The JWT string from the Authorization header.
     # @return [Hash] The decoded payload (the user claims).
+    # @raise (see #verify_token)
+    def verify(token)
+      verify_token(token).claims
+    end
+
+    # Same checks as #verify, for callers that need the JOSE header as well.
+    # @param token [String] The JWT string from the Authorization header.
+    # @return [Token] The verified claims and header.
     # @raise [JWT::DecodeError] If the token is invalid, expired, replayed, or signature fails.
     # @raise [KeyFetchError] If the key material could not be obtained.
     # @raise [ReplayCacheError] If replay protection is on and its store is unavailable.
-    def verify(token)
-      payload = decode_with_rotation(token)
+    def verify_token(token)
+      check_numeric_claims!(token)
+      payload, header = decode_with_rotation(token)
+      check_type!(header)
       # Only a token that passed every other check is recorded: an expired or
       # mis-signed token must not be able to "burn" a jti.
       @replay_guard&.check!(payload)
-      payload
+      Token.new(claims: payload, header: header)
     end
 
     private
@@ -123,15 +165,95 @@ module RackJwtVerifier
     end
 
     # Performs the cryptographic verification and claim validation. The `true`
-    # is required to enable verification checks; only the payload is returned.
+    # is required to enable verification checks.
+    # @return [Array(Hash, Hash)] payload and header.
     def decode(token)
-      payload, _header =
-        if @key_source.jwks?
-          JWT.decode(token, nil, true, @decode_options.merge(jwks: @key_source.jwks_loader))
-        else
-          JWT.decode(token, @key_source.verification_key, true, @decode_options)
-        end
-      payload
+      if @key_source.jwks?
+        JWT.decode(token, nil, true, @decode_options.merge(jwks: @key_source.jwks_loader))
+      else
+        JWT.decode(token, @key_source.verification_key, true, @decode_options)
+      end
+    end
+
+    # ruby-jwt before 3.3.1 runs these claims through #to_i: a textual nbf
+    # skips the not-before check (GHSA-gp6v-qjfx-hrxc), an exp of "9999999999"
+    # is accepted, and an Array or 1e400 raises NoMethodError or
+    # FloatDomainError out of JWT.decode. Hence the look at the payload *before*
+    # it is verified. That can only refuse a token, never accept one: whatever
+    # passes still goes through the full verification.
+    def check_numeric_claims!(token)
+      payload, _header = JWT.decode(token, nil, false)
+      return unless payload.is_a?(Hash)
+
+      NUMERIC_CLAIMS.each do |claim|
+        next unless payload.key?(claim)
+
+        value = payload[claim]
+        next if value.is_a?(Numeric) && value.finite?
+
+        raise JWT::InvalidPayload, "#{claim} claim must be a number"
+      end
+    end
+
+    # RFC 9068 §4 / RFC 8725 §3.11. The issuer signs its id_tokens with the
+    # same key, and for the same audience if that is the client_id, so the
+    # header's typ is what tells them from access tokens.
+    def check_type!(header)
+      return if @require_typ.nil?
+
+      typ = header["typ"]
+      return if typ.is_a?(String) && @require_typ.include?(normalize_type(typ))
+
+      expected = @require_typ.join(" or ")
+      raise InvalidTokenTypeError, "Missing typ header: require_typ expects #{expected}" if typ.nil?
+
+      raise InvalidTokenTypeError, "Invalid token type: expected #{expected}, got #{typ.inspect[0, 50]}"
+    end
+
+    # Media types are case-insensitive, and RFC 7515 §4.1.9 lets the sender
+    # leave out the "application/" prefix.
+    def normalize_type(typ)
+      typ.downcase.delete_prefix("application/")
+    end
+
+    def build_required_types(types)
+      return nil if types.nil?
+
+      list = Array(types)
+      if list.empty? || !list.all? { |typ| typ.is_a?(String) && !normalize_type(typ.strip).empty? }
+        raise ConfigurationError,
+              "require_typ must be a non-empty String or an Array of them, e.g. \"at+jwt\" (got #{types.inspect})"
+      end
+
+      list.map { |typ| normalize_type(typ.strip) }.uniq.freeze
+    end
+
+    # decode_options go to JWT.decode, minus what would get around this class:
+    # - String keys: ruby-jwt 2.x ignores most of them, but both majors honour
+    #   "algorithm" — ahead of the policy-checked :algorithms list;
+    # - :key, which ruby-jwt does not know;
+    # - :jwks, a second way to say what the jwks: option says. It worked, so it
+    #   is only deprecated, unless there is a key set for it to contradict.
+    def check_decode_options!(options)
+      decode_options = options.fetch(:decode_options, {})
+      strings = decode_options.keys.grep_v(Symbol)
+      unless strings.empty?
+        raise ConfigurationError, "decode_options keys must be Symbols (got #{strings.map(&:inspect).join(', ')})"
+      end
+
+      if decode_options.key?(:key)
+        raise ConfigurationError, "decode_options[:key] has no effect; pass the key as public_key: or jwks:"
+      end
+      return unless decode_options.key?(:jwks)
+
+      if options[:jwks] || options[:jwks_url]
+        raise ConfigurationError, "decode_options[:jwks] cannot be combined with jwks: or jwks_url:; remove it"
+      end
+
+      (options[:logger] || Kernel).warn(
+        "rack_jwt_verifier: decode_options[:jwks] is deprecated and will be refused in 0.5.0; " \
+        "pass the key set as the jwks: key source instead."
+      )
     end
 
     def key_source_name(options)
@@ -153,6 +275,8 @@ module RackJwtVerifier
         KeySource::RemoteJwks.new(url: options[:jwks_url], **remote_options(options))
       when :shared_secret
         KeySource::Secret.new(options[:shared_secret])
+      when :jwks
+        KeySource::InProcessJwks.new(options[:jwks])
       end
     end
 

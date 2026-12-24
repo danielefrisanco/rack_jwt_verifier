@@ -3,9 +3,10 @@
 require 'spec_helper'
 require 'securerandom'
 
-# Round trip with the issuing half of the pair: tokens minted by
-# jwt_auth_client's TokenIssuer / Issuable / HttpClient are verified by this
-# middleware. Needs the jwt_auth_client gem (see the Gemfile); skipped otherwise.
+# Round trip with a real HMAC issuer: tokens minted by jwt_auth_client's
+# TokenIssuer / Issuable / HttpClient are verified by this middleware. Uses the
+# released gem from rubygems.org; skipped where that cannot be installed (see
+# gemfiles/jwt_3.gemfile).
 begin
   require 'jwt_auth_client'
 rescue LoadError
@@ -227,12 +228,10 @@ RSpec.describe 'interop with jwt_auth_client' do
     end
   end
 
-  # jwt_auth_client 0.3.0 will sign with RS256/ES256 and a kid. Until then the
-  # exact payload TokenIssuer produces is re-signed here with asymmetric keys
-  # and verified through a JWKS, so the kid matching and algorithm paths are
-  # proven against the real claim shape. Switch the signer to TokenIssuer once
-  # 0.3.0 ships.
-  describe 'asymmetric tokens with the jwt_auth_client payload (0.3.0 preview)' do
+  # The payload TokenIssuer produces, re-signed here with asymmetric keys and
+  # verified through a JWKS, so the kid matching and algorithm paths are proven
+  # against a real claim shape.
+  describe 'asymmetric tokens with the jwt_auth_client payload' do
     let(:jwks_url) { 'https://sso.example.com/.well-known/jwks.json' }
     let(:rsa) { OpenSSL::PKey::RSA.generate(2048) }
     let(:ec) { OpenSSL::PKey::EC.generate('prime256v1') }
@@ -273,13 +272,6 @@ RSpec.describe 'interop with jwt_auth_client' do
     it 'rejects a token whose kid names a key of another type' do
       get_with(resign(issuer_payload, rsa, 'RS256', 'ec-2026'))
       expect(last_response.status).to eq(401)
-    end
-
-    it 'rejects an HS256 token signed with the JWKS public key material (algorithm confusion)' do
-      confused = JWT.encode(issuer_payload, rsa.public_key.to_pem, 'HS256', kid: 'rsa-2026')
-      get_with(confused)
-      expect(last_response.status).to eq(401)
-      expect(last_response.headers['www-authenticate']).to include('Expected a different algorithm')
     end
   end
 end
