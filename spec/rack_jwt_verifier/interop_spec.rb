@@ -1,31 +1,13 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'jwt_auth_client'
 require 'securerandom'
 
 # Round trip with a real HMAC issuer: tokens minted by jwt_auth_client's
 # TokenIssuer / Issuable / HttpClient are verified by this middleware. Uses the
-# released gem from rubygems.org; skipped where that cannot be installed (see
-# gemfiles/jwt_3.gemfile).
-begin
-  require 'jwt_auth_client'
-rescue LoadError
-  # handled below
-end
-
+# released gem from rubygems.org.
 RSpec.describe 'interop with jwt_auth_client' do
-  if !defined?(JwtAuthClient::VERSION)
-    it 'is skipped', skip: 'jwt_auth_client is not available (see the Gemfile)' do
-      # placeholder so the skip is visible in the output
-    end
-    next
-  elsif Gem::Version.new(JwtAuthClient::VERSION) < Gem::Version.new('0.2.0')
-    it 'is skipped', skip: "jwt_auth_client #{JwtAuthClient::VERSION} is older than 0.2.0" do
-      # placeholder so the skip is visible in the output
-    end
-    next
-  end
-
   include Rack::Test::Methods
 
   let(:secret) { SecureRandom.hex(32) } # 64 bytes: enough for HS512 too

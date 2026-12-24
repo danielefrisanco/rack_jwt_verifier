@@ -448,10 +448,10 @@ $ bundle install
 $ bundle exec rake            # specs + rubocop
 $ bundle exec rspec
 $ BUNDLE_GEMFILE=gemfiles/rack_2.gemfile bundle exec rspec   # the Rack 2 leg
-$ BUNDLE_GEMFILE=gemfiles/jwt_3.gemfile bundle exec rspec    # the ruby-jwt 3 leg
+$ BUNDLE_GEMFILE=gemfiles/jwt_2.gemfile bundle exec rspec    # the ruby-jwt 2 leg
 ```
 
-The interop specs use the released `jwt_auth_client` gem. Its 0.2.0 requires ruby-jwt 2, so they are skipped on the ruby-jwt 3 leg.
+The main `Gemfile` runs on Rack 3 and ruby-jwt 3. The interop specs use the released `jwt_auth_client` gem and run on every leg.
 
 License
 -------

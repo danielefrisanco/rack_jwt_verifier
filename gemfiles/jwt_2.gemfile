@@ -1,0 +1,8 @@
+# frozen_string_literal: true
+
+# Same as the main Gemfile, which resolves to ruby-jwt 3, held on the 2 line
+# for the CI matrix:
+#   BUNDLE_GEMFILE=gemfiles/jwt_2.gemfile bundle exec rspec
+eval_gemfile File.expand_path("../Gemfile", __dir__)
+
+gem "jwt", "~> 2.8"
