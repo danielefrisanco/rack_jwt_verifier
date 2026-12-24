@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Development only: the interop specs use `jwt_auth_client` 0.2.2, which allows ruby-jwt 3, and now run
+  on every CI leg. The main `Gemfile` resolves to ruby-jwt 3, so the separate leg is now
+  `gemfiles/jwt_2.gemfile`.
+
 ## [0.4.0] - 2026-12-24
 
 Everything an OAuth 2 resource server needs next to an RFC 9068 issuer: a token type check, an
