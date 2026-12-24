@@ -5,3 +5,8 @@
 eval_gemfile File.expand_path("../Gemfile", __dir__)
 
 gem "jwt", "~> 3.0"
+
+# jwt_auth_client 0.2.0 requires jwt ~> 2.8, so it cannot be installed here and
+# the interop specs skip. Drop this once a release that allows jwt 3 is on
+# rubygems.org.
+dependencies.reject! { |dependency| dependency.name == "jwt_auth_client" }
